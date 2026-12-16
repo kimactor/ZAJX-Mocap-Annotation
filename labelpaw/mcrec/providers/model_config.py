@@ -17,6 +17,9 @@ class ModelSettings:
     sapiens2_python: str = ""
     locateanything_model_dir: str = ""
     locateanything_python: str = ""
+    yolo_python: str = ""
+    yolo_detect_weights: str = ""
+    yolo_pose_weights: str = ""
     device: str = "cuda:0"
     config_path: str = field(default="", repr=False, compare=False)
 
@@ -61,11 +64,15 @@ def default_model_settings() -> ModelSettings:
     if not os.path.isfile(checkpoint) and os.path.isfile(sapiens_04):
         checkpoint = sapiens_04
     env_python = find_env_python(("sapiens2", "locateanything"))
+    yolo_python = find_env_python(("sapiens2", "ultralytics", "yolo")) or env_python
     return ModelSettings(
         sapiens2_checkpoint=checkpoint,
         sapiens2_python=env_python,
         locateanything_model_dir=os.path.join(models_dir, "LocateAnything3B"),
         locateanything_python=env_python,
+        yolo_python=yolo_python,
+        yolo_detect_weights="",
+        yolo_pose_weights="",
         device="cuda:0",
     )
 
@@ -84,6 +91,9 @@ def load_model_settings(path: str | None = None) -> ModelSettings:
                     "sapiens2_python",
                     "locateanything_model_dir",
                     "locateanything_python",
+                    "yolo_python",
+                    "yolo_detect_weights",
+                    "yolo_pose_weights",
                     "device",
                 ):
                     value = data.get(key)

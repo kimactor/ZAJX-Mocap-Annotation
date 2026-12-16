@@ -47,7 +47,8 @@ class ModelSettingsDialog(QDialog):
         root = QVBoxLayout(self)
         intro = QLabel(
             "模型在独立的外部 Python 环境中运行，主界面只通过 worker 进程调用。\n"
-            "Sapiens2 使用 308 点姿态模型，界面取前 17 个 COCO 关键点；LocateAnything3B 按查询类别返回物体框。"
+            "Sapiens2 使用 308 点姿态模型，界面取前 17 个 COCO 关键点；LocateAnything3B 按查询类别返回物体框。\n"
+            "YOLO 权重可选填：检测权重用于补充物体框，姿态权重用于补充骨架建议（需 ultralytics 环境）。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #94a3b8; font-size: 12px;")
@@ -69,6 +70,18 @@ class ModelSettingsDialog(QDialog):
 
         self.edit_locate_python = QLineEdit()
         form.addRow("LocateAnything3B Python 环境:", self._path_row(self.edit_locate_python, self._browse_locate_python, "浏览"))
+
+        self.edit_yolo_python = QLineEdit()
+        self.edit_yolo_python.setPlaceholderText("含 ultralytics 的 Python 环境（可选）")
+        form.addRow("YOLO Python 环境:", self._path_row(self.edit_yolo_python, self._browse_yolo_python, "浏览"))
+
+        self.edit_yolo_detect = QLineEdit()
+        self.edit_yolo_detect.setPlaceholderText("YOLO 检测权重 best.pt（可选）")
+        form.addRow("YOLO 检测权重:", self._path_row(self.edit_yolo_detect, self._browse_yolo_detect, "权重"))
+
+        self.edit_yolo_pose = QLineEdit()
+        self.edit_yolo_pose.setPlaceholderText("YOLO 姿态权重 best.pt（可选）")
+        form.addRow("YOLO 姿态权重:", self._path_row(self.edit_yolo_pose, self._browse_yolo_pose, "权重"))
 
         self.edit_device = QLineEdit()
         self.edit_device.setPlaceholderText("cuda:0")
@@ -107,6 +120,9 @@ class ModelSettingsDialog(QDialog):
         self.edit_sapiens_python.setText(settings.sapiens2_python)
         self.edit_locate_dir.setText(settings.locateanything_model_dir)
         self.edit_locate_python.setText(settings.locateanything_python)
+        self.edit_yolo_python.setText(settings.yolo_python)
+        self.edit_yolo_detect.setText(settings.yolo_detect_weights)
+        self.edit_yolo_pose.setText(settings.yolo_pose_weights)
         self.edit_device.setText(settings.device or "cuda:0")
         self.lbl_validation.setText("")
 
@@ -145,6 +161,30 @@ class ModelSettingsDialog(QDialog):
         if path:
             self.edit_locate_python.setText(path)
 
+    def _browse_yolo_python(self) -> None:
+        start = self.edit_yolo_python.text().strip() or ""
+        if os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _ = QFileDialog.getOpenFileName(self, "选择 YOLO 环境的 Python", start, "Python (python.exe python);;所有文件 (*.*)")
+        if path:
+            self.edit_yolo_python.setText(path)
+
+    def _browse_yolo_detect(self) -> None:
+        start = self.edit_yolo_detect.text().strip() or ""
+        if os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _ = QFileDialog.getOpenFileName(self, "选择 YOLO 检测权重", start, "PyTorch 权重 (*.pt);;所有文件 (*.*)")
+        if path:
+            self.edit_yolo_detect.setText(path)
+
+    def _browse_yolo_pose(self) -> None:
+        start = self.edit_yolo_pose.text().strip() or ""
+        if os.path.isfile(start):
+            start = os.path.dirname(start)
+        path, _ = QFileDialog.getOpenFileName(self, "选择 YOLO 姿态权重", start, "PyTorch 权重 (*.pt);;所有文件 (*.*)")
+        if path:
+            self.edit_yolo_pose.setText(path)
+
     def _validate_path(self, label: str, path: str, want_dir: bool) -> str:
         if not path:
             return ""
@@ -161,6 +201,9 @@ class ModelSettingsDialog(QDialog):
             self._validate_path("Sapiens2 Python 环境", self.edit_sapiens_python.text().strip(), want_dir=False),
             self._validate_path("LocateAnything3B 模型目录", self.edit_locate_dir.text().strip(), want_dir=True),
             self._validate_path("LocateAnything3B Python 环境", self.edit_locate_python.text().strip(), want_dir=False),
+            self._validate_path("YOLO Python 环境", self.edit_yolo_python.text().strip(), want_dir=False),
+            self._validate_path("YOLO 检测权重", self.edit_yolo_detect.text().strip(), want_dir=False),
+            self._validate_path("YOLO 姿态权重", self.edit_yolo_pose.text().strip(), want_dir=False),
         ]
         problems = [p for p in problems if p]
         if problems:
@@ -176,6 +219,9 @@ class ModelSettingsDialog(QDialog):
             sapiens2_python=self.edit_sapiens_python.text().strip(),
             locateanything_model_dir=self.edit_locate_dir.text().strip(),
             locateanything_python=self.edit_locate_python.text().strip(),
+            yolo_python=self.edit_yolo_python.text().strip(),
+            yolo_detect_weights=self.edit_yolo_detect.text().strip(),
+            yolo_pose_weights=self.edit_yolo_pose.text().strip(),
             device=device,
             config_path=self._original_path,
         )

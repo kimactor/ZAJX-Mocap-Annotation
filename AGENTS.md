@@ -17,7 +17,8 @@
 ## Layout
 
 - `labelpaw/mcrec/`：MCRec 会话读取、骨架 Schema、overlay 项目存储、校对 UI（`window.py`、`canvas.py`）、模型设置弹窗（`model_dialog.py`）、共享 AI 预标注逻辑（`prelabel.py`）、批量预标注（`batch_dialog.py`、`batch_job.py`）和 YOLO 导出（`export_yolo.py`，只导出 `confirmed`，按帧号末尾留出验证集）。
-- `labelpaw/mcrec/providers/`：外部模型 worker（`sapiens2_worker.py`、`locateanything_worker.py`）、JSONL 协议（`worker_common.py`）、QProcess 客户端（`process_client.py`）、路径配置（`model_config.py`）与 LocateAnything 答案解析（`locate_parsing.py`）。
+- `labelpaw/mcrec/providers/`：外部模型 worker（`sapiens2_worker.py`、`locateanything_worker.py`、`yolo_worker.py`）、JSONL 协议（`worker_common.py`）、QProcess 客户端（`process_client.py`）、路径配置（`model_config.py`）与 LocateAnything 答案解析（`locate_parsing.py`）。
+- `labelpaw/mcrec/dtw.py`、`sequence_export.py`：DTW 后端（缺失点掩码、归一化、模板分类、拒识阈值、评估、JSON 模型包）与已确认骨架轨迹序列导出（按 `camera_id + person_id`，不含无跨帧 ID 的 extras）；UI 尚未接入。
 - `models/`：本地大模型目录（不纳入 Git），当前含 `LocateAnything3B/`、`sapiens2-pose-0.8b/`、`sapiens2-pose-0.4b/`；见 `models/README.md`。
 - `labelpaw/config/skeletons/`：内置骨架定义（当前 `coco17.json`）；用户自定义骨架放运行目录 `runs/skeletons/*.json`，格式见 `coco17.json` 与 `skeletons.py`。
 - `labelpaw/config/config/person.json` 是旧标注器的关键点模板，不要与新 Schema 混用。
@@ -32,7 +33,11 @@
 - 模型输出未经人工确认不是真值；导出训练数据只取 overlay 中 `confirmed` 的观测。
 - AI 预标注：Sapiens2 仅重标当前帧当前相机中 `pending` 的骨架关键点（bbox 沿用原框，写入 `items` 的 `keypoints` 和 `source="sapiens2"`，确认/弃用目标跳过）；LocateAnything3B 的新物体框写入 overlay `extras`（`extra:object:<frame>:<cam>:<seq>`，`label` 为类别下标、`label_name` 为英文类别、`score=None`），重跑时只替换同帧同相机未确认的 LocateAnything 建议。`重置(U)` 只改状态，`恢复原始/删除建议` 才清除几何修改或删除 extra。
 - AI 推理在外部 Python 进程中通过 stdin/stdout JSONL 运行，同一时间只保留一个模型进程；worker 脚本需要能被外部解释器按真实文件路径执行（打包时用 add-data 复制，不能只打进 PYZ）。
-- 批量预标注（`BatchPrelabelJob`）同一时间只允许 1 个在途请求，任务按模型分组（先全部 Sapiens2，再全部 LocateAnything3B）以避免反复加载模型；每 10 个任务/完成/失败时保存 overlay，取消时窗口静默停止 worker、保存已完成结果并刷新视图；批量运行期间禁用 AI 单帧、导出和模型设置。
+- 批量预标注（`BatchPrelabelJob`）同一时间只允许 1 个在途请求，任务按 provider 分组（Sapiens2 → YOLO 姿态 → YOLO 检测 → LocateAnything3B）以避免反复加载模型；每 10 个任务/完成/失败时保存 overlay，取消时窗口静默停止 worker、保存已完成结果并刷新视图；成功响应后写 `batch_done[provider]` 用于断点续跑，`dataChanged(frame,cam)` 触达当前可见帧实时刷新。
+- YOLO 预标注：`yolo_detect` 的框写入 `extras`（`source="yolo_detect"`，`score` 为检测置信度，类别名取权重 `names`）；`yolo_pose` 写入骨架 extras（`source="yolo_pose"`，`title` 默认 `person <seq>`）。两者重跑只替换同来源未确认建议；人工新增物体 `source="manual"`。
+- 检测导出按**类别显示名**（`item.class_name`，缺省 `class_<raw_label>`）排序并分配连续 YOLO class id；YAML 中不安全的名称用 JSON 双引号包裹。类别显示名可由“改类别”写入 `label_name` 覆盖（原始对象存 `items`，extra 存 `extras`）。
+- 全局人物 ID：仅从 `skeletons_3d.camera_links[cam_id]` 映射为只读 `ReviewItem.global_person_id` 显示，不写回源数据、不臆造 3D 额外关节名称。
+- Overlay 有 `revision` / 条目 `rev`；Sapiens2 请求快照携带 `rev`，结果返回时若目标状态非 pending、extras 已删除或 `rev` 变化则跳过，防止覆盖加载期间的人工修改。
 
 ## Forbidden
 

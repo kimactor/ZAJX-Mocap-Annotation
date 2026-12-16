@@ -22,17 +22,20 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -45,6 +48,8 @@ from .model_dialog import ModelSettingsDialog
 from .prelabel import (
     apply_locateanything_result,
     apply_sapiens2_result,
+    apply_yolo_detect_result,
+    apply_yolo_pose_result,
     categories_from_text,
     prepare_sapiens2_request,
 )
@@ -86,6 +91,17 @@ QPushButton#mcrecPrimary:hover { background: #16a34a; }
 QPushButton#mcrecDanger { background: #7f1d1d; border-color: #ef4444; color: #ffffff; }
 QPushButton#mcrecDanger:hover { background: #991b1b; }
 QPushButton#mcrecCamBtn { padding: 4px 8px; font-size: 11px; min-width: 68px; }
+QToolButton {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 6px; padding: 5px 10px;
+}
+QToolButton:hover { background: #273449; }
+QToolButton:disabled { color: #64748b; border-color: #1e293b; background: #111827; }
+QToolButton::menu-indicator { image: none; width: 0px; }
+QMenu { background: #111827; color: #e2e8f0; border: 1px solid #334155; padding: 4px; }
+QMenu::item { padding: 6px 16px; border-radius: 4px; }
+QMenu::item:selected { background: #155e75; }
+QMenu::item:disabled { color: #64748b; }
 QListWidget {
     background: #111827; color: #e2e8f0; border: 1px solid #334155;
     border-radius: 6px; outline: none; padding: 3px;
@@ -287,7 +303,16 @@ class McrecReviewWindow(QMainWindow):
             "选择一个帧范围、相机和模型，后台依次运行 Sapiens2 / LocateAnything3B；\n"
             "结果全部作为待确认预标注写入，可随时取消并保留已完成结果。"
         )
+        self.btnYolo = QToolButton()
+        self.btnYolo.setText("YOLO 预标注 ▾")
+        self.btnYolo.setPopupMode(QToolButton.InstantPopup)
+        self.btnYolo.setToolTip("使用模型设置中的 YOLO 检测/姿态权重预标注当前帧当前相机；结果作为待确认建议加入")
+        yolo_menu = QMenu(self.btnYolo)
+        self.actYoloDetect = yolo_menu.addAction("YOLO 检测本帧")
+        self.actYoloPose = yolo_menu.addAction("YOLO 姿态本帧")
+        self.btnYolo.setMenu(yolo_menu)
         self.btnBatchPrelabel.setEnabled(False)
+        self.btnYolo.setEnabled(False)
         self.btnSapiens.setEnabled(False)
         self.btnLocate.setEnabled(False)
         self.editQuery = QLineEdit()
@@ -300,6 +325,7 @@ class McrecReviewWindow(QMainWindow):
         ai_row.addWidget(lbl_ai)
         ai_row.addWidget(self.btnSapiens)
         ai_row.addWidget(self.btnLocate)
+        ai_row.addWidget(self.btnYolo)
         ai_row.addWidget(self.btnBatchPrelabel)
         ai_row.addWidget(QLabel("查询:"))
         ai_row.addWidget(self.editQuery)
@@ -357,6 +383,18 @@ class McrecReviewWindow(QMainWindow):
         self.btnConfirmAll = QPushButton("确认本相机本帧全部未弃用目标")
         self.btnConfirmAll.setToolTip("将当前帧当前相机下所有未弃用的骨架和物体标记为已确认（明确的人工确认动作）")
         panel_layout.addWidget(self.btnConfirmAll)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(6)
+        self.btnAddBox = QPushButton("新增物体框")
+        self.btnAddBox.setToolTip("在画布上拖拽绘制新的物体框并填写类别名称；作为人工新增的待确认物体加入")
+        self.btnAddBox.setEnabled(False)
+        self.btnEditClass = QPushButton("改类别")
+        self.btnEditClass.setToolTip("修改所选物体的类别名称；导出 YOLO 检测集时按类别名称合并")
+        self.btnEditClass.setEnabled(False)
+        edit_row.addWidget(self.btnAddBox)
+        edit_row.addWidget(self.btnEditClass)
+        panel_layout.addLayout(edit_row)
 
         self.lblDetail = QLabel("未选中目标。")
         self.lblDetail.setWordWrap(True)
@@ -419,6 +457,11 @@ class McrecReviewWindow(QMainWindow):
         self.listItems.currentItemChanged.connect(self._on_list_selection_changed)
         self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.itemEdited.connect(self._on_item_edited)
+        self.canvas.boxDrawn.connect(self._on_box_drawn)
+        self.actYoloDetect.triggered.connect(lambda: self._run_yolo_current("detect"))
+        self.actYoloPose.triggered.connect(lambda: self._run_yolo_current("pose"))
+        self.btnAddBox.clicked.connect(self._begin_add_box)
+        self.btnEditClass.clicked.connect(self._edit_selected_class)
         self.btnConfirm.clicked.connect(lambda: self._set_selected_status(STATUS_CONFIRMED))
         self.btnReject.clicked.connect(lambda: self._set_selected_status(STATUS_REJECTED))
         self.btnReset.clicked.connect(lambda: self._set_selected_status(STATUS_PENDING, advance=False))
@@ -720,7 +763,10 @@ class McrecReviewWindow(QMainWindow):
         else:
             score_text = f"{item.score:.2f}"
         edited = "  *" if item.edited else ""
-        return f"{label}  {item.title}  ·  {score_text}  ·  {STATUS_LABELS.get(item.status, item.status)}{edited}"
+        global_note = ""
+        if item.kind == KIND_SKELETON and item.global_person_id is not None:
+            global_note = f"  ·  全局#{item.global_person_id}"
+        return f"{label}  {item.title}{global_note}  ·  {score_text}  ·  {STATUS_LABELS.get(item.status, item.status)}{edited}"
 
     @staticmethod
     def _list_color(item: ReviewItem) -> QColor:
@@ -826,6 +872,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnReset.setEnabled(False)
             self.btnRevert.setText("恢复原始")
             self.btnRevert.setEnabled(False)
+            self.btnEditClass.setEnabled(False)
             return
 
         status = STATUS_LABELS.get(item.status, item.status)
@@ -843,6 +890,8 @@ class McrecReviewWindow(QMainWindow):
             total = max(len(item.keypoints or []), self.schema.kpt_count if self.schema else 0)
             present = sum(1 for p in (item.keypoints or []) if p is not None)
             lines.append(f"关节：已有 {present} / {total}" + (f"（骨架定义 {self.schema.name} {self.schema.kpt_count} 点）" if self.schema else ""))
+            if item.global_person_id is not None:
+                lines.append(f"全局人物：#{item.global_person_id}（MCIS 3D camera_links）")
         else:
             label_text = item.class_name if item.class_name not in (None, "") else item.raw_label
             confidence_text = f"{item.score:.3f}" if item.score is not None else "模型未提供"
@@ -863,6 +912,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnRevert.setToolTip("清除该目标的人工/AI 修改并恢复 MCRec 原始预标注")
             has_overlay = self.project is not None and self.project.get_entry(item.id) is not None
             self.btnRevert.setEnabled(bool(has_overlay))
+        self.btnEditClass.setEnabled(item.kind == KIND_OBJECT and not self._ai_busy and not self._export_active)
         self._refresh_joint_controls(item)
 
     def _joint_slot_count(self, item: ReviewItem) -> int:
@@ -915,9 +965,73 @@ class McrecReviewWindow(QMainWindow):
         self.lblStatus.setText(f"放置关节 {int(index)}: {name} —— 在图像上点击目标位置，Esc 取消")
 
     def _cancel_placement(self) -> None:
+        cancelled = False
         if self.canvas.placing_joint() is not None:
             self.canvas.cancel_place_joint()
-            self.lblStatus.setText("已取消关节放置")
+            cancelled = True
+        if self.canvas.is_drawing_box():
+            self.canvas.cancel_box_draw()
+            cancelled = True
+        if cancelled:
+            self.lblStatus.setText("已取消当前操作")
+
+    def _begin_add_box(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        if self.canvas.placing_joint() is not None:
+            self.canvas.cancel_place_joint()
+        self.canvas.begin_box_draw()
+        self.lblStatus.setText("新增物体框：在图像上按住左键拖拽绘制矩形，Esc 取消")
+
+    def _next_manual_class_name(self) -> str:
+        return str(QSettings("LabelPaw", "LabelPaw").value("mcrec/manual_class", "object") or "object")
+
+    def _on_box_drawn(self, bbox) -> None:
+        if self.session is None or self.project is None or self.cam_id is None:
+            return
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+        except (TypeError, ValueError):
+            return
+        if x2 - x1 < 2.0 or y2 - y1 < 2.0:
+            return
+        default_name = self._next_manual_class_name()
+        name, ok = QInputDialog.getText(self, "新增物体", "类别名称:", text=default_name)
+        name = (name or "").strip()
+        if not ok or not name:
+            self.lblStatus.setText("已取消新增物体")
+            return
+        frame_index, cam_id = self.frame_index, self.cam_id
+        extra_id = self.project.add_extra(
+            KIND_OBJECT,
+            frame_index,
+            cam_id,
+            [x1, y1, x2, y2],
+            label=0,
+            label_name=name,
+            score=None,
+            source="manual",
+        )
+        QSettings("LabelPaw", "LabelPaw").setValue("mcrec/manual_class", name)
+        self._save_project()
+        self._reload_view(keep_selection=True, select_id=extra_id)
+        self._select_item(extra_id)
+        extra = self._item_by_id(extra_id)
+        self.lblStatus.setText(f"已新增物体：{extra.title if extra else name}（待确认）")
+
+    def _edit_selected_class(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None or item.kind != KIND_OBJECT or self.project is None:
+            return
+        current = item.class_name if item.class_name else f"class_{item.raw_label}"
+        name, ok = QInputDialog.getText(self, "修改类别", "类别名称:", text=current)
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        self.project.apply_class_name(item.id, name)
+        self._save_project()
+        self._reload_view(keep_selection=True, select_id=item.id)
+        self.lblStatus.setText(f"已修改类别: {item.title} -> {name}")
 
     # ---------- edits and status ----------
     def _on_item_edited(self, obs_id: str, payload: dict) -> None:
@@ -1030,7 +1144,11 @@ class McrecReviewWindow(QMainWindow):
         self.btnExportPose.setEnabled(can_export)
         self.btnSapiens.setEnabled(can_ai)
         self.btnLocate.setEnabled(can_ai)
+        self.btnYolo.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
+        self.btnAddBox.setEnabled(can_ai)
+        item = self._item_by_id(self.selected_id)
+        self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
         self.editQuery.setEnabled(can_ai)
         self.btnModelSettings.setEnabled(not self._ai_busy and not export_running)
 
@@ -1192,7 +1310,7 @@ class McrecReviewWindow(QMainWindow):
     def _run_sapiens2_current(self) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
             return
-        instances, snapshot = prepare_sapiens2_request(self.items)
+        instances, snapshot = prepare_sapiens2_request(self.items, self.project)
         if not instances:
             QMessageBox.information(
                 self,
@@ -1278,6 +1396,55 @@ class McrecReviewWindow(QMainWindow):
         self.lblStatus.setText(message)
         self._set_ai_busy(False)
 
+    def _run_yolo_current(self, task: str) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        provider = "yolo_detect" if task == "detect" else "yolo_pose"
+        task_label = "YOLO 检测" if task == "detect" else "YOLO 姿态"
+        image_path = self.session.image_path(self.cam_id, self.frame_index)
+        if not os.path.isfile(image_path):
+            QMessageBox.warning(self, f"{task_label} 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        frame_index, cam_id = self.frame_index, self.cam_id
+        payload = {"image_path": image_path}
+        self._set_ai_busy(True)
+        self.lblStatus.setText(f"正在请求 {task_label} 预标注当前帧当前相机...")
+        try:
+            self.model_service.request(
+                provider,
+                payload,
+                lambda result: self._apply_yolo_result(task, result, frame_index, cam_id),
+                lambda message: self._on_ai_failed(f"{task_label} 预标注", message),
+            )
+        except Exception as exc:
+            self._set_ai_busy(False)
+            QMessageBox.warning(self, f"无法启动 {task_label}", str(exc))
+
+    def _apply_yolo_result(self, task: str, result, frame_index: int, cam_id: int) -> None:
+        title = "YOLO 检测 预标注" if task == "detect" else "YOLO 姿态 预标注"
+        try:
+            if task == "detect":
+                added, removed = apply_yolo_detect_result(self.project, result, frame_index, cam_id)
+                skipped = 0
+                noun = "物体建议"
+            else:
+                added, removed, skipped = apply_yolo_pose_result(self.project, result, frame_index, cam_id)
+                noun = "骨架建议"
+        except ValueError as exc:
+            self._on_ai_failed(title, str(exc))
+            return
+        if added:
+            self._save_project()
+        if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
+            self._reload_view(keep_selection=True)
+        message = f"{title.strip()}已添加 {added} 个{noun}（待确认）"
+        if removed:
+            message += f"，替换旧待确认建议 {removed} 个"
+        if skipped:
+            message += f"，跳过无效 {skipped} 个"
+        self.lblStatus.setText(message)
+        self._set_ai_busy(False)
+
     def _on_ai_failed(self, title: str, message: str) -> None:
         self._set_ai_busy(False)
         self.lblStatus.setText(f"{title}失败: {message}")
@@ -1287,11 +1454,15 @@ class McrecReviewWindow(QMainWindow):
     def _open_batch_dialog(self) -> None:
         if self._ai_busy or self.session is None or self.project is None:
             return
+        settings = self.model_settings
+        yolo_python_ok = bool(settings.yolo_python and os.path.isfile(settings.yolo_python))
         dialog = BatchPrelabelDialog(
             self.session.total_frames,
             self.frame_index,
             self.session.cameras,
             default_query=self.editQuery.text(),
+            yolo_detect_available=bool(yolo_python_ok and settings.yolo_detect_weights and os.path.isfile(settings.yolo_detect_weights)),
+            yolo_pose_available=bool(yolo_python_ok and settings.yolo_pose_weights and os.path.isfile(settings.yolo_pose_weights)),
             parent=self,
         )
         if dialog.exec() != QDialog.Accepted:
@@ -1333,6 +1504,7 @@ class McrecReviewWindow(QMainWindow):
         job.progress.connect(self._on_batch_progress)
         job.finished.connect(self._on_batch_finished)
         job.failed.connect(self._on_batch_failed)
+        job.dataChanged.connect(self._on_batch_data_changed)
         dialog.canceled.connect(self._cancel_batch)
         self.lblStatus.setText(
             f"批量预标注开始: 帧 {options['start_frame']}~{options['end_frame']}，"
@@ -1349,6 +1521,13 @@ class McrecReviewWindow(QMainWindow):
         dialog.setValue(max(0, min(total, done)))
         dialog.setLabelText(message)
 
+    def _on_batch_data_changed(self, frame_index: int, cam_id: int) -> None:
+        # Live-refresh the visible frame/camera while the modal batch runs.
+        if self._batch_job is None or self.session is None or self.project is None:
+            return
+        if frame_index == self.frame_index and cam_id == self.cam_id:
+            self._reload_view(keep_selection=True)
+
     def _detach_batch_signals(self, job: BatchPrelabelJob, dialog: Optional[QProgressDialog]) -> None:
         if dialog is not None:
             try:
@@ -1359,6 +1538,7 @@ class McrecReviewWindow(QMainWindow):
             (job.progress, self._on_batch_progress),
             (job.finished, self._on_batch_finished),
             (job.failed, self._on_batch_failed),
+            (job.dataChanged, self._on_batch_data_changed),
         ):
             try:
                 signal.disconnect(slot)
@@ -1441,11 +1621,26 @@ class McrecReviewWindow(QMainWindow):
             if summary.get("skipped_no_target"):
                 text += f"，无待确认骨架跳过 {summary['skipped_no_target']} 个相机帧"
             lines.append(text)
+        if summary.get("run_yolo_detect"):
+            lines.append(
+                f"YOLO 检测: 添加 {summary.get('yolo_detect_added', 0)} 个物体建议，"
+                f"替换旧待确认建议 {summary.get('yolo_detect_removed', 0)} 个"
+            )
+        if summary.get("run_yolo_pose"):
+            text = (
+                f"YOLO 姿态: 添加 {summary.get('yolo_pose_added', 0)} 个骨架建议，"
+                f"替换旧待确认建议 {summary.get('yolo_pose_removed', 0)} 个"
+            )
+            if summary.get("yolo_pose_skipped"):
+                text += f"，跳过无效姿态 {summary['yolo_pose_skipped']} 个"
+            lines.append(text)
         if summary.get("run_locate"):
             lines.append(
                 f"LocateAnything3B: 处理 {summary['locate_requests_ok']} 个相机帧，"
                 f"添加 {summary['locate_added']} 个物体建议，替换旧待确认建议 {summary['locate_removed']} 个"
             )
+        if summary.get("resumed_skipped"):
+            lines.append(f"断点续跑跳过已完成任务: {summary['resumed_skipped']} 个")
         if summary.get("skipped_missing_image"):
             lines.append(f"缺少图像跳过: {summary['skipped_missing_image']} 个相机帧")
         lines.extend(

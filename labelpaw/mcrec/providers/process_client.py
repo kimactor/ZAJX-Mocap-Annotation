@@ -66,6 +66,23 @@ class ModelService(QObject):
                 raise ValueError("LocateAnything3B Python 环境未配置或不存在，请在“模型设置”中选择 python.exe。")
             if not model or not os.path.isdir(model):
                 raise ValueError(f"LocateAnything3B 模型目录不存在，请在“模型设置”中选择模型目录。\n当前路径: {model}")
+        elif provider in ("yolo_detect", "yolo_pose"):
+            python = settings.yolo_python.strip()
+            task = "detect" if provider == "yolo_detect" else "pose"
+            model = (settings.yolo_detect_weights if task == "detect" else settings.yolo_pose_weights).strip()
+            script = worker_script_path("yolo_worker.py")
+            task_label = "YOLO 检测" if task == "detect" else "YOLO 姿态"
+            if not python or not os.path.isfile(python):
+                raise ValueError(f"{task_label} Python 环境未配置或不存在，请在“模型设置”中选择含 ultralytics 的 python.exe。")
+            if not model or not os.path.isfile(model):
+                raise ValueError(f"{task_label}权重不存在，请在“模型设置”中选择权重文件。\n当前路径: {model}")
+            if not os.path.isfile(script):
+                raise ValueError(f"找不到模型 worker 脚本: {script}")
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert("PYTHONIOENCODING", "utf-8")
+            env.insert("PYTHONUTF8", "1")
+            args = ["-u", script, "--model", model, "--task", task, "--device", settings.device.strip() or "cuda:0"]
+            return python, args, env
         else:
             raise ValueError(f"未知模型提供方: {provider}")
         if not os.path.isfile(script):
@@ -140,6 +157,10 @@ class ModelService(QObject):
             return "Sapiens2"
         if provider == "locateanything":
             return "LocateAnything3B"
+        if provider == "yolo_detect":
+            return "YOLO 检测"
+        if provider == "yolo_pose":
+            return "YOLO 姿态"
         return provider
 
     def _shutdown_process(self) -> None:

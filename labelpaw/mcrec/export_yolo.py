@@ -8,8 +8,10 @@ adjacent-frame leakage.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -57,7 +59,7 @@ class ExportResult:
     exported_frames: int = 0
     val_frames: int = 0
     val_ratio: float = 0.0
-    label_map: dict[int, int] = field(default_factory=dict)
+    label_map: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -219,13 +221,13 @@ def _build_entries(
     width: float,
     height: float,
     visible_threshold: float,
-) -> tuple[list[_ExportEntry], list[str], dict[int, int], Optional[int], int, int]:
+) -> tuple[list[_ExportEntry], list[str], dict[str, int], Optional[int], int, int]:
     entries: list[_ExportEntry] = []
     skipped = 0
     missing_images = 0
-    label_map: dict[int, int] = {}
+    label_map: dict[str, int] = {}
     kpt_count: Optional[int] = None
-    pending_entries: list[tuple[_TargetGroup, list[tuple[int, str, Optional[str]]]]] = []
+    pending_entries: list[tuple[_TargetGroup, list[tuple[str, str]]]] = []
 
     if task == "pose":
         kpt_count = schema.kpt_count if schema else 0
@@ -237,17 +239,20 @@ def _build_entries(
     for group in groups:
         rows: list[str] = []
         if task == "detect":
-            raw_rows: list[tuple[int, str, Optional[str]]] = []
+            raw_rows: list[tuple[str, str]] = []
             for item in group.items:
-                raw_class = _class_id_from_label(item.raw_label, fallback=0)
-                if raw_class is None:
-                    skipped += 1
-                    continue
+                class_name = (item.class_name or "").strip()
+                if not class_name:
+                    raw_class = _class_id_from_label(item.raw_label, fallback=None)
+                    if raw_class is None:
+                        skipped += 1
+                        continue
+                    class_name = f"class_{raw_class}"
                 bbox_text = _format_bbox(item.bbox, width, height)
                 if bbox_text is None:
                     skipped += 1
                     continue
-                raw_rows.append((raw_class, bbox_text, item.class_name))
+                raw_rows.append((class_name, bbox_text))
             if not raw_rows:
                 continue
             pending_entries.append((group, raw_rows))
@@ -272,19 +277,18 @@ def _build_entries(
             entries.append(_ExportEntry(group.frame_index, group.cam_id, group.image_path, rows))
 
     if task == "detect":
-        name_by_raw: dict[int, str] = {}
-        for _, raw_rows in pending_entries:
-            for raw, _, class_name in raw_rows:
-                if class_name and raw not in name_by_raw:
-                    name_by_raw[raw] = class_name
-        raw_classes = sorted({raw for _, raw_rows in pending_entries for raw, _, _ in raw_rows})
-        label_map = {raw: index for index, raw in enumerate(raw_classes)}
-        class_names = [name_by_raw.get(raw) or f"class_{raw}" for raw in raw_classes]
+        # Merge classes by display name so raw labels, manual renames and model
+        # extras with the same class name share one YOLO class id.
+        class_names = sorted(
+            {name for _, raw_rows in pending_entries for name, _ in raw_rows},
+            key=lambda value: (value.casefold(), value),
+        )
+        label_map = {name: index for index, name in enumerate(class_names)}
         for group, raw_rows in pending_entries:
             if not os.path.isfile(group.image_path):
                 missing_images += 1
                 continue
-            rows = [f"{label_map[raw]} {bbox_text}" for raw, bbox_text, _ in raw_rows]
+            rows = [f"{label_map[name]} {bbox_text}" for name, bbox_text in raw_rows]
             entries.append(_ExportEntry(group.frame_index, group.cam_id, group.image_path, rows))
     else:
         class_names = ["person"]
@@ -303,6 +307,16 @@ def _apply_split(entries: list[_ExportEntry], val_ratio: float) -> int:
     for entry in entries:
         entry.split = "val" if entry.frame_index in val_frames else "train"
     return len(val_frames)
+
+
+_YAML_PLAIN_RE = re.compile(r"^[A-Za-z0-9_\u0080-\uffff][A-Za-z0-9_.\-\u0080-\uffff ]*$")
+
+
+def _yaml_class_name(name: str) -> str:
+    """Emit plain YAML scalars for normal names and JSON-quote unsafe ones."""
+    if _YAML_PLAIN_RE.match(name) and name.strip() == name:
+        return name
+    return json.dumps(name, ensure_ascii=False)
 
 
 def _write_yaml(
@@ -325,7 +339,7 @@ def _write_yaml(
         "names:",
     ]
     for index, name in enumerate(class_names):
-        lines.append(f"  {index}: {name}")
+        lines.append(f"  {index}: {_yaml_class_name(name)}")
     if task == "pose":
         lines.append(f"kpt_shape: [{kpt_count}, 3]")
         if add_flip_idx:

@@ -111,6 +111,7 @@ class ReviewItem:
     class_name: Optional[str] = None
     source: str = "mcrec"
     is_extra: bool = False
+    global_person_id: Any = None
 
     @property
     def is_skeleton(self) -> bool:
@@ -132,6 +133,8 @@ class OverlayProject:
             "ui_state": {},
             "items": {},
             "extras": {},
+            "batch_done": {},
+            "revision": 0,
             "next_extra_seq": 1,
         }
         if os.path.isfile(self.path):
@@ -157,6 +160,8 @@ class OverlayProject:
         self.data.setdefault("ui_state", {})
         self.data.setdefault("items", {})
         self.data.setdefault("extras", {})
+        self.data.setdefault("batch_done", {})
+        self.data.setdefault("revision", 0)
         self.data.setdefault("next_extra_seq", 1 + len(self.data["extras"]))
 
     @property
@@ -174,6 +179,19 @@ class OverlayProject:
     def is_extra(self, obs_id: str) -> bool:
         return obs_id in self.extras
 
+    def _bump_revision(self, entry: Optional[dict] = None) -> int:
+        revision = int(self.data.get("revision", 0)) + 1
+        self.data["revision"] = revision
+        if entry is not None:
+            entry["rev"] = revision
+        return revision
+
+    def item_revision(self, obs_id: str) -> int:
+        if obs_id in self.extras:
+            return int(self.extras[obs_id].get("rev", 0))
+        entry = self.get_entry(obs_id)
+        return int(entry.get("rev", 0)) if entry else 0
+
     def get_entry(self, obs_id: str) -> Optional[dict]:
         entry = self.items.get(obs_id)
         return entry if isinstance(entry, dict) else None
@@ -187,11 +205,35 @@ class OverlayProject:
         return status if status in VALID_STATUSES else STATUS_PENDING
 
     def _prune(self, obs_id: str, entry: dict) -> None:
-        has_geometry = entry.get("bbox") is not None or entry.get("keypoints") is not None
-        if entry.get("status", STATUS_PENDING) == STATUS_PENDING and not has_geometry:
+        has_override = (
+            entry.get("bbox") is not None
+            or entry.get("keypoints") is not None
+            or entry.get("label_name") is not None
+        )
+        if entry.get("status", STATUS_PENDING) == STATUS_PENDING and not has_override:
             self.items.pop(obs_id, None)
         else:
             self.items[obs_id] = entry
+
+    def apply_class_name(self, obs_id: str, name: str) -> None:
+        """Set/clear a human or model class-name override for an object target."""
+        clean = (name or "").strip()
+        timestamp = datetime.now().isoformat(timespec="seconds")
+        if obs_id in self.extras:
+            entry = copy.deepcopy(self.extras[obs_id])
+            entry["label_name"] = clean or entry.get("label_name")
+            entry["updated_at"] = timestamp
+            self._bump_revision(entry)
+            self.extras[obs_id] = entry
+            return
+        entry = copy.deepcopy(self.get_entry(obs_id) or {})
+        if clean:
+            entry["label_name"] = clean
+        else:
+            entry.pop("label_name", None)
+        entry["updated_at"] = timestamp
+        self._bump_revision(entry)
+        self._prune(obs_id, entry)
 
     def apply_status(self, obs_id: str, status: str) -> None:
         if status not in VALID_STATUSES:
@@ -201,11 +243,13 @@ class OverlayProject:
             entry = copy.deepcopy(self.extras[obs_id])
             entry["status"] = status
             entry["updated_at"] = timestamp
+            self._bump_revision(entry)
             self.extras[obs_id] = entry
             return
         entry = copy.deepcopy(self.get_entry(obs_id) or {})
         entry["status"] = status
         entry["updated_at"] = timestamp
+        self._bump_revision(entry)
         self._prune(obs_id, entry)
 
     def apply_geometry(
@@ -231,6 +275,7 @@ class OverlayProject:
             if source:
                 entry["source"] = source
             entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            self._bump_revision(entry)
             self.extras[obs_id] = entry
             return
 
@@ -259,6 +304,7 @@ class OverlayProject:
         if source:
             entry["source"] = source
         entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        self._bump_revision(entry)
         self._prune(obs_id, entry)
 
     def add_extra(
@@ -298,6 +344,7 @@ class OverlayProject:
             "created_at": now,
             "updated_at": now,
         }
+        self._bump_revision(entry)
         self.extras[extra_id] = entry
         return extra_id
 
@@ -323,10 +370,15 @@ class OverlayProject:
                 continue
             self.extras.pop(extra_id, None)
             removed += 1
+        if removed:
+            self._bump_revision()
         return removed
 
     def remove_extra(self, obs_id: str) -> bool:
-        return self.extras.pop(obs_id, None) is not None
+        removed = self.extras.pop(obs_id, None) is not None
+        if removed:
+            self._bump_revision()
+        return removed
 
     def reset_item(self, obs_id: str) -> None:
         if obs_id in self.extras:
@@ -336,6 +388,20 @@ class OverlayProject:
 
     def set_ui_state(self, **values: Any) -> None:
         self.ui_state.update(values)
+
+    @staticmethod
+    def batch_task_key(frame_index: int, cam_id: int) -> str:
+        return f"{int(frame_index)}:{int(cam_id)}"
+
+    def batch_done_keys(self, provider: str) -> set[str]:
+        done = self.data.setdefault("batch_done", {})
+        return set(done.get(provider, []) or [])
+
+    def mark_batch_done(self, provider: str, frame_index: int, cam_id: int) -> None:
+        done = self.data.setdefault("batch_done", {})
+        keys = set(done.get(provider, []) or [])
+        keys.add(self.batch_task_key(frame_index, cam_id))
+        done[provider] = sorted(keys)
 
     def save(self) -> None:
         folder = os.path.dirname(self.path)
@@ -358,10 +424,27 @@ def session_info(session: MCRecSession) -> dict:
     }
 
 
+def _global_person_ids(frame: FrameBundle, cam_id: int) -> dict[Any, Any]:
+    """Map per-camera 2D person_id -> MCIS 3D global person_id via camera_links."""
+    mapping: dict[Any, Any] = {}
+    for skeleton in frame.skeletons_3d:
+        links = skeleton.camera_links or []
+        if 0 <= cam_id < len(links):
+            local_id = links[cam_id]
+            try:
+                if int(local_id) < 0:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            mapping[local_id] = skeleton.person_id
+    return mapping
+
+
 def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayProject] = None) -> list[ReviewItem]:
     """Resolve raw detections with overlay edits/status for one camera."""
     items: list[ReviewItem] = []
     frame_index = frame.frame_index
+    global_ids = _global_person_ids(frame, cam_id)
 
     for det in frame.poses_by_cam.get(cam_id, []):
         obs_id = skeleton_obs_id(frame_index, cam_id, det.person_id, det.raw_index)
@@ -393,6 +476,7 @@ def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayP
                 bbox_overridden=bool(entry and entry.get("bbox") is not None),
                 keypoints_overridden=bool(entry and entry.get("keypoints") is not None),
                 source=str(entry.get("source") or "mcrec") if entry else "mcrec",
+                global_person_id=global_ids.get(det.person_id),
             )
         )
 
@@ -401,13 +485,19 @@ def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayP
         entry = project.get_entry(obs_id) if project else None
         raw_bbox = list(det.aabb)
         bbox = list(entry["bbox"]) if entry and entry.get("bbox") is not None else list(raw_bbox)
+        class_name = entry.get("label_name") if entry else None
+        if isinstance(class_name, str):
+            class_name = class_name.strip() or None
+        else:
+            class_name = None
+        display_label = class_name if class_name else det.label
         items.append(
             ReviewItem(
                 id=obs_id,
                 kind=KIND_OBJECT,
                 frame_index=frame_index,
                 cam_id=cam_id,
-                title=f"object {det.label} #{det.track_id}",
+                title=f"object {display_label} #{det.track_id}",
                 bbox=bbox,
                 raw_bbox=raw_bbox,
                 keypoints=None,
@@ -420,6 +510,7 @@ def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayP
                 status=(entry.get("status") if entry else STATUS_PENDING) or STATUS_PENDING,
                 edited=bool(entry.get("edited")) if entry else False,
                 bbox_overridden=bool(entry and entry.get("bbox") is not None),
+                class_name=class_name,
                 source=str(entry.get("source") or "mcrec") if entry else "mcrec",
             )
         )

@@ -12,6 +12,8 @@ import time
 import unittest
 import zlib
 
+import numpy as np
+
 from labelpaw.mcrec.project import (
     KIND_OBJECT,
     KIND_SKELETON,
@@ -24,10 +26,14 @@ from labelpaw.mcrec.project import (
     items_for_camera,
     pad_keypoints,
 )
+from labelpaw.mcrec.dtw import DtwClassifier, dtw_distance, prepare_sequence
 from labelpaw.mcrec.export_yolo import ExportError, export_yolo_dataset
+from labelpaw.mcrec.sequence_export import export_skeleton_sequences
 from labelpaw.mcrec.prelabel import (
     apply_locateanything_result,
     apply_sapiens2_result,
+    apply_yolo_detect_result,
+    apply_yolo_pose_result,
     categories_from_text,
     default_batch_frame_range,
     prepare_sapiens2_request,
@@ -427,6 +433,135 @@ class OverlayProjectTests(unittest.TestCase):
         self.assertEqual(frame_status_counts(items), {STATUS_PENDING: 1, STATUS_CONFIRMED: 1, STATUS_REJECTED: 0})
 
 
+class SkeletonSequenceAndDtwTests(unittest.TestCase):
+    def test_export_confirmed_tracks_as_sequences(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            # Put the same raw person (cam 0, person 7) into frames 1 and 2.
+            for frame_index in (1, 2):
+                sk_path = os.path.join(session_dir, "skeleton", f"frame_{frame_index:06d}.json")
+                with open(sk_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                cam0 = next(g for g in data["poses_2d"] if g["cam_id"] == 0)
+                if frame_index == 1:
+                    cam0["detections"].append({"person_id": 7, "bbox": [10.0, 8.0, 40.0, 40.0], "keypoints": _coco_keypoints(17, 0.7)})
+                else:
+                    cam0["detections"] = [{"person_id": 7, "bbox": [10.0, 8.0, 40.0, 40.0], "keypoints": _coco_keypoints(17, 0.6)}]
+                _dump(sk_path, data)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            # Frame 1 already had person 15 at index 0, so appended person 7 has raw index 1.
+            for obs_id in ("sk:0:0:7:0", "sk:1:0:7:1", "sk:2:0:7:0", "sk:1:0:15:0"):
+                project.apply_status(obs_id, STATUS_CONFIRMED)
+
+            out_path = os.path.join(tmp, "sequences.json")
+            payload = export_skeleton_sequences(session, project, out_path=out_path, start_frame=0, end_frame=2, cameras=[0], kpt_count=17)
+            self.assertEqual(payload["kpt_count"], 17)
+            self.assertEqual(len(payload["sequences"]), 1)  # person 15 has only one confirmed frame
+            sequence = payload["sequences"][0]
+            self.assertEqual((sequence["camera_id"], sequence["person_id"]), (0, 7))
+            self.assertEqual(sequence["frames"], [0, 1, 2])
+            self.assertEqual(sequence["length"], 3)
+            self.assertEqual(len(sequence["keypoints"]), 3)
+            self.assertEqual(sequence["keypoints"][2][0], [15.0, 12.0, 0.6])
+            self.assertTrue(os.path.isfile(out_path))
+            with open(out_path, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["sequences"][0]["frames"], [0, 1, 2])
+
+            partial = export_skeleton_sequences(session, project, start_frame=0, end_frame=1, cameras=[0], kpt_count=17)
+            self.assertEqual(partial["sequences"][0]["frames"], [0, 1])
+            with self.assertRaises(ValueError):
+                export_skeleton_sequences(session, project, start_frame=2, end_frame=0, cameras=[0])
+            with self.assertRaises(ValueError):
+                export_skeleton_sequences(session, project, cameras=[9])
+
+    @staticmethod
+    def _synthetic_sequence(kind: str, frames: int, phase: float = 0.0) -> list:
+        sequence = []
+        for index in range(frames):
+            t = index / max(1, frames - 1) * 2.0 * np.pi + phase
+            if kind == "wave":
+                points = [
+                    [np.cos(t), np.sin(t), 0.9],
+                    [-np.cos(t), -np.sin(t), 0.9],
+                    [0.5 * np.cos(t + 1.0), 0.5 * np.sin(t + 1.0), 0.9],
+                    [-0.5 * np.cos(t + 1.0), -0.5 * np.sin(t + 1.0), 0.9],
+                ]
+            else:
+                lift = 0.5 + 0.4 * np.sin(t)
+                points = [
+                    [-1.0, 0.0, 0.9],
+                    [1.0, 0.0, 0.9],
+                    [0.0, lift, 0.9],
+                    [0.0, -lift, 0.9],
+                ]
+            sequence.append(points)
+        return sequence
+
+    def test_dtw_classification_missing_points_rejection_and_bundle(self):
+        rng = np.random.default_rng(7)
+        train_sequences, train_labels = [], []
+        for frames, phase in ((18, 0.0), (22, 0.15), (26, -0.1)):
+            train_sequences.append(self._synthetic_sequence("wave", frames, phase))
+            train_labels.append("wave")
+            train_sequences.append(self._synthetic_sequence("press", frames, phase))
+            train_labels.append("press")
+
+        # Missing points stay masked; distance remains finite.
+        with_missing = copy.deepcopy(train_sequences[0])
+        for frame_index in range(0, len(with_missing), 3):
+            with_missing[frame_index][1] = None
+            with_missing[frame_index][2][2] = 0.0
+        prepared_missing = prepare_sequence(with_missing)
+        self.assertFalse(prepared_missing.mask[0, 1])
+        self.assertFalse(prepared_missing.mask[0, 2])
+        distance_missing = dtw_distance(prepared_missing, prepare_sequence(train_sequences[0]))
+        self.assertTrue(np.isfinite(distance_missing))
+
+        classifier = DtwClassifier(band_ratio=0.25)
+        classifier.fit(train_sequences, train_labels)
+        self.assertEqual(classifier.classes, ["press", "wave"])
+
+        test_sequences, test_labels = [], []
+        for frames, phase in ((20, 0.05), (24, 0.1), (17, -0.05)):
+            for kind in ("wave", "press"):
+                seq = self._synthetic_sequence(kind, frames, phase)
+                noisy = []
+                for frame in seq:
+                    noisy.append([[p[0] + float(rng.normal(0, 0.01)), p[1] + float(rng.normal(0, 0.01)), p[2]] for p in frame])
+                test_sequences.append(noisy)
+                test_labels.append(kind)
+        evaluation = classifier.evaluate(test_sequences, test_labels)
+        self.assertEqual(evaluation["accuracy"], 1.0)
+        self.assertEqual(evaluation["correct"], 6)
+        self.assertEqual(evaluation["rejected"], 0)
+        self.assertIn("wave", evaluation["confusion"])
+
+        threshold = classifier.calibrate_threshold()
+        self.assertTrue(np.isfinite(threshold) and threshold > 0)
+        self.assertFalse(classifier.predict(test_sequences[0])["rejected"])
+        # A tiny threshold forces rejection and returns the unknown label.
+        rejected = classifier.predict(test_sequences[0], reject_threshold=1e-9)
+        self.assertTrue(rejected["rejected"])
+        self.assertEqual(rejected["label"], "unknown")
+        self.assertEqual(rejected["best_class"], "wave")
+        self.assertEqual(len(rejected["top"]), 2)
+
+        bundle_path = os.path.join(tempfile.mkdtemp(prefix="dtw_test_"), "action.dtwpack.json")
+        classifier.save(bundle_path)
+        reloaded = DtwClassifier.load(bundle_path)
+        self.assertEqual(reloaded.classes, classifier.classes)
+        original = classifier.predict(test_sequences[1], reject_threshold=threshold)
+        restored = reloaded.predict(test_sequences[1], reject_threshold=threshold)
+        self.assertEqual(original["label"], restored["label"])
+        self.assertAlmostEqual(original["best_distance"], restored["best_distance"], places=5)
+        with self.assertRaises(ValueError):
+            DtwClassifier.from_dict({"version": 1})
+        with self.assertRaises(ValueError):
+            prepare_sequence([])
+
+
 class ModelSettingsAndParsingTests(unittest.TestCase):
     def test_model_settings_roundtrip_and_partial_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,6 +646,48 @@ class PrelabelHelperTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_sapiens2_result(project, snapshot, "not-a-dict")
 
+    def test_sapiens2_stale_snapshot_and_deleted_extra_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            sk_id = "sk:0:0:7:0"
+            raw_bbox = [10.0, 8.0, 40.0, 40.0]
+            raw_kps = [[15.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+            items = items_for_camera(frame, 0, project)
+            instances, snapshot = prepare_sapiens2_request(items, project)
+            self.assertEqual(snapshot[sk_id]["rev"], 0)
+            # Human moves the item while the model request is loading.
+            edited = [list(p) for p in raw_kps]
+            edited[0] = [18.0, 14.0, 0.8]
+            project.apply_geometry(sk_id, raw_bbox, raw_kps, raw_bbox, edited)
+            rev_after_edit = project.item_revision(sk_id)
+            self.assertGreater(rev_after_edit, 0)
+            points = [[20.0 + i, 10.0 + i * 0.5, 0.9] for i in range(17)]
+            applied, skipped = apply_sapiens2_result(project, snapshot, {"instances": [{"id": sk_id, "keypoints": points}]})
+            self.assertEqual((applied, skipped), (0, 1))
+            self.assertEqual(project.get_entry(sk_id)["keypoints"][0], [18.0, 14.0, 0.8])
+            self.assertEqual(project.item_revision(sk_id), rev_after_edit)
+
+            # A fresh snapshot/same revision can be applied normally.
+            items = items_for_camera(frame, 0, project)
+            instances, snapshot = prepare_sapiens2_request(items, project)
+            applied, skipped = apply_sapiens2_result(project, snapshot, {"instances": [{"id": sk_id, "keypoints": points}]})
+            self.assertEqual((applied, skipped), (1, 0))
+            self.assertEqual(project.get_entry(sk_id)["keypoints"][0], [20.0, 10.0, 0.9])
+
+            # Deleting a pending extra while the request is in flight must skip it.
+            extra_id = project.add_extra(KIND_SKELETON, 0, 0, [10.0, 8.0, 40.0, 40.0], keypoints=raw_kps, label=0, label_name="person", source="yolo_pose")
+            items = items_for_camera(frame, 0, project)
+            instances, snapshot = prepare_sapiens2_request(items, project)
+            self.assertIn(extra_id, snapshot)
+            project.remove_extra(extra_id)
+            applied, skipped = apply_sapiens2_result(project, snapshot, {"instances": [{"id": extra_id, "keypoints": points}]})
+            self.assertEqual((applied, skipped), (0, 1))
+            self.assertNotIn(extra_id, project.extras)
+            self.assertNotIn(extra_id, project.items)
+
     def test_apply_locateanything_replaces_pending_keeps_confirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
             session_dir = make_recording(tmp, write_images=True)
@@ -539,6 +716,80 @@ class PrelabelHelperTests(unittest.TestCase):
             self.assertEqual(new_extra.raw_label, 1)
             with self.assertRaises(ValueError):
                 apply_locateanything_result(project, None, 0, 0, ["box"])
+
+    def test_apply_yolo_detect_and_pose_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+
+            detect_result = {
+                "task": "detect",
+                "boxes": [
+                    {"label": "bag", "class_id": 2, "confidence": 0.82, "bbox": [5, 6, 25, 30]},
+                    {"label": "capsule", "class_id": 0, "confidence": 0.4, "bbox": [30, 20, 40, 44]},
+                ],
+            }
+            added, removed = apply_yolo_detect_result(project, detect_result, 0, 0)
+            self.assertEqual((added, removed), (2, 0))
+            extras = [it for it in items_for_camera(frame, 0, project) if it.is_extra]
+            self.assertEqual({it.class_name for it in extras}, {"bag", "capsule"})
+            self.assertTrue(all(it.source == "yolo_detect" and it.status == STATUS_PENDING for it in extras))
+            bag = next(it for it in extras if it.class_name == "bag")
+            self.assertAlmostEqual(bag.score, 0.82)
+            self.assertEqual(bag.raw_label, 2)
+
+            project.apply_status(bag.id, STATUS_CONFIRMED)
+            added, removed = apply_yolo_detect_result(project, {"boxes": [{"label": "bag", "class_id": 2, "confidence": 0.9, "bbox": [6, 6, 26, 30]}]}, 0, 0)
+            self.assertEqual((added, removed), (1, 1))
+            self.assertEqual(project.get_status(bag.id), STATUS_CONFIRMED)
+
+            keypoints = [[20.0 + i, 12.0 + i * 0.5, 0.9] for i in range(17)]
+            pose_result = {
+                "task": "pose",
+                "detections": [
+                    {"label": "person", "class_id": 0, "confidence": 0.77, "bbox": [10, 8, 44, 42], "keypoints": keypoints},
+                    {"label": "person", "class_id": 0, "confidence": 0.1, "bbox": [1, 1, 5, 5], "keypoints": [[0, 0, 0]] * 17},
+                ],
+            }
+            added, removed, skipped = apply_yolo_pose_result(project, pose_result, 0, 0)
+            self.assertEqual((added, removed, skipped), (1, 0, 1))
+            items = items_for_camera(frame, 0, project)
+            skeleton_extras = [it for it in items if it.is_extra and it.kind == KIND_SKELETON]
+            self.assertEqual(len(skeleton_extras), 1)
+            skeleton_extra = skeleton_extras[0]
+            self.assertEqual(skeleton_extra.source, "yolo_pose")
+            self.assertEqual(len(skeleton_extra.keypoints), 17)
+            self.assertEqual(skeleton_extra.keypoints[0], [20.0, 12.0, 0.9])
+            self.assertAlmostEqual(skeleton_extra.score, 0.77)
+            self.assertEqual(skeleton_extra.status, STATUS_PENDING)
+
+            # Rerunning YOLO pose replaces the pending skeleton extra.
+            added, removed, skipped = apply_yolo_pose_result(project, pose_result, 0, 0)
+            self.assertEqual((added, removed, skipped), (1, 1, 1))
+            self.assertNotIn(skeleton_extra.id, project.extras)
+            items = items_for_camera(frame, 0, project)
+            skeleton_extra = next(it for it in items if it.is_extra and it.kind == KIND_SKELETON)
+
+            # Pending YOLO pose suggestions can be re-labeled by Sapiens2 like raw skeletons.
+            instances, snapshot = prepare_sapiens2_request(items)
+            ids = {inst["id"] for inst in instances}
+            self.assertIn(skeleton_extra.id, ids)
+            new_points = [[30.0 + i, 20.0 + i * 0.5, 0.8] for i in range(17)]
+            applied, skipped_sk = apply_sapiens2_result(
+                project, snapshot, {"instances": [{"id": skeleton_extra.id, "keypoints": new_points}]}
+            )
+            self.assertEqual((applied, skipped_sk), (1, 0))
+            refreshed = next(it for it in items_for_camera(frame, 0, project) if it.id == skeleton_extra.id)
+            self.assertEqual(refreshed.source, "sapiens2")
+            self.assertEqual(refreshed.keypoints[0], [30.0, 20.0, 0.8])
+            self.assertEqual(refreshed.status, STATUS_PENDING)
+
+            with self.assertRaises(ValueError):
+                apply_yolo_detect_result(project, None, 0, 0)
+            with self.assertRaises(ValueError):
+                apply_yolo_pose_result(project, None, 0, 0)
 
 
 class ExtraItemsTests(unittest.TestCase):
@@ -586,6 +837,44 @@ class ExtraItemsTests(unittest.TestCase):
             items = items_for_camera(frame, 0, reloaded)
             self.assertTrue(any(it.id == extra_id and it.status == STATUS_CONFIRMED for it in items))
 
+    def test_class_name_override_and_global_person_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame0 = session.load_frame(0)
+            frame1 = session.load_frame(1)
+            path = os.path.join(tmp, "overlay.labelpaw.json")
+            project = OverlayProject(path)
+            raw_obj_id = "obj:0:0:3:0"
+
+            project.apply_class_name(raw_obj_id, "box")
+            self.assertEqual(project.get_status(raw_obj_id), STATUS_PENDING)
+            raw_obj = next(it for it in items_for_camera(frame0, 0, project) if it.id == raw_obj_id)
+            self.assertEqual(raw_obj.class_name, "box")
+            self.assertEqual(raw_obj.title, "object box #3")
+            self.assertEqual(raw_obj.raw_label, 0)
+            project.save()
+            reloaded = OverlayProject(path)
+            self.assertEqual(reloaded.get_entry(raw_obj_id)["label_name"], "box")
+            reloaded.reset_item(raw_obj_id)
+            self.assertNotIn(raw_obj_id, reloaded.items)
+            raw_again = next(it for it in items_for_camera(frame0, 0, reloaded) if it.id == raw_obj_id)
+            self.assertEqual(raw_again.title, "object 0 #3")
+
+            extra_id = project.add_extra(KIND_OBJECT, 0, 0, [2.0, 2.0, 9.0, 9.0], label=0, label_name="cone", source="manual")
+            project.apply_class_name(extra_id, "traffic cone")
+            extra = next(it for it in items_for_camera(frame0, 0, project) if it.id == extra_id)
+            self.assertEqual(extra.class_name, "traffic cone")
+            self.assertEqual(extra.title, "object traffic cone #1")
+
+            # MCIS 3D camera_links maps both cameras' 2D person ids to global person 17.
+            cam0_items = items_for_camera(frame1, 0, project)
+            cam1_items = items_for_camera(frame1, 1, project)
+            sk0 = next(it for it in cam0_items if it.kind == KIND_SKELETON)
+            sk1 = next(it for it in cam1_items if it.kind == KIND_SKELETON)
+            self.assertEqual(sk0.global_person_id, 17)
+            self.assertEqual(sk1.global_person_id, 17)
+
 
 class YoloExportTests(unittest.TestCase):
     def setUp(self):
@@ -616,7 +905,7 @@ class YoloExportTests(unittest.TestCase):
         self.assertEqual((result.train_images, result.val_images), (1, 0))
         self.assertEqual(result.instances, 1)
         self.assertEqual(result.class_names, ["class_0"])
-        self.assertEqual(result.label_map, {0: 0})
+        self.assertEqual(result.label_map, {"class_0": 0})
         self.assertIsNone(result.kpt_shape)
         self.assertEqual(result.yaml_path, os.path.join(out_dir, "data.yaml"))
         label_path = os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt")
@@ -696,7 +985,7 @@ class YoloExportTests(unittest.TestCase):
         out_dir = self._out("out_classes")
         result = export_yolo_dataset(session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
 
-        self.assertEqual(result.label_map, {0: 0, 2: 1})
+        self.assertEqual(result.label_map, {"class_0": 0, "class_2": 1})
         self.assertEqual(result.class_names, ["class_0", "class_2"])
         with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
             lines = [line.split() for line in f.read().strip().splitlines()]
@@ -791,17 +1080,40 @@ class YoloExportTests(unittest.TestCase):
         )
         out_dir = self._out("out_extra")
         result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
-        self.assertEqual(result.label_map, {0: 0, 2: 1})
-        self.assertEqual(result.class_names, ["class_0", "bag"])
+        self.assertEqual(result.label_map, {"bag": 0, "class_0": 1})
+        self.assertEqual(result.class_names, ["bag", "class_0"])
         self.assertEqual(result.instances, 2)
         with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
             lines = [line.split() for line in f.read().strip().splitlines()]
-        self.assertEqual([line[0] for line in lines], ["0", "1"])
+        # Raw object comes first in items_for_camera (class_0 -> 1), then the bag extra (0).
+        self.assertEqual([line[0] for line in lines], ["1", "0"])
         with open(result.yaml_path, encoding="utf-8") as f:
             yaml_text = f.read()
-        self.assertIn("0: class_0", yaml_text)
-        self.assertIn("1: bag", yaml_text)
+        self.assertIn("0: bag", yaml_text)
+        self.assertIn("1: class_0", yaml_text)
         self.assertNotIn("box", yaml_text)
+
+    def test_detection_export_merges_by_class_name_and_quotes_unsafe_names(self):
+        raw_id = "obj:0:0:3:0"
+        self.project.apply_class_name(raw_id, "box")
+        self.project.apply_status(raw_id, STATUS_CONFIRMED)
+        extra1 = self.project.add_extra(KIND_OBJECT, 0, 0, [10.0, 12.0, 24.0, 26.0], label=7, label_name="box", score=0.8, source="yolo_detect")
+        extra2 = self.project.add_extra(KIND_OBJECT, 0, 0, [28.0, 30.0, 44.0, 46.0], label=0, label_name="red: box", score=None, source="manual")
+        self.project.apply_status(extra1, STATUS_CONFIRMED)
+        self.project.apply_status(extra2, STATUS_CONFIRMED)
+
+        out_dir = self._out("out_merged_classes")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
+        self.assertEqual(result.class_names, ["box", "red: box"])
+        self.assertEqual(result.label_map, {"box": 0, "red: box": 1})
+        self.assertEqual(result.instances, 3)
+        with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
+            class_indices = [line.split()[0] for line in f.read().strip().splitlines()]
+        self.assertEqual(class_indices, ["0", "0", "1"])
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertIn("0: box", yaml_text)
+        self.assertIn('1: "red: box"', yaml_text)
 
     def test_missing_image_is_counted(self):
         self.project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
@@ -840,6 +1152,9 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             sapiens2_python="C:/envs/sapiens2/python.exe",
             locateanything_model_dir="C:/models/LocateAnything3B",
             locateanything_python="C:/envs/la/python.exe",
+            yolo_python="C:/envs/yolo/python.exe",
+            yolo_detect_weights="C:/weights/det_best.pt",
+            yolo_pose_weights="C:/weights/pose_best.pt",
             device="cuda:1",
             config_path="C:/runs/mcrec_models.json",
         )
@@ -849,11 +1164,17 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             self.assertEqual(dialog.edit_sapiens_python.text(), settings.sapiens2_python)
             self.assertEqual(dialog.edit_locate_dir.text(), settings.locateanything_model_dir)
             self.assertEqual(dialog.edit_locate_python.text(), settings.locateanything_python)
+            self.assertEqual(dialog.edit_yolo_python.text(), settings.yolo_python)
+            self.assertEqual(dialog.edit_yolo_detect.text(), settings.yolo_detect_weights)
+            self.assertEqual(dialog.edit_yolo_pose.text(), settings.yolo_pose_weights)
             self.assertEqual(dialog.edit_device.text(), "cuda:1")
             dialog.edit_device.setText("cpu")
             result = dialog.settings()
             self.assertEqual(result.device, "cpu")
             self.assertEqual(result.sapiens2_checkpoint, settings.sapiens2_checkpoint)
+            self.assertEqual(result.yolo_detect_weights, settings.yolo_detect_weights)
+            self.assertEqual(result.yolo_pose_weights, settings.yolo_pose_weights)
+            self.assertEqual(result.yolo_python, settings.yolo_python)
             self.assertEqual(result.config_path, settings.config_path)
         finally:
             dialog.deleteLater()
@@ -1048,6 +1369,8 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             opts = dialog.options()
             self.assertEqual(opts["cameras"], [0, 1])
             self.assertEqual(opts["frame_step"], 1)
+            self.assertTrue(opts["resume"])
+            self.assertFalse(opts["run_yolo_detect"] or opts["run_yolo_pose"])
             self.assertTrue(opts["run_sapiens2"] and opts["run_locate"])
             self.assertEqual(opts["categories"], ["person", "box"])
 
@@ -1138,6 +1461,245 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             self.assertEqual(len(saved.extras), 2)
             self.assertEqual(saved.get_entry("sk:1:0:15:0")["source"], "sapiens2")
 
+    def test_yolo_and_manual_edit_ui_flow(self):
+        from unittest import mock as umock
+
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QInputDialog
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        class FakeService:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.calls.append((provider, payload))
+                if provider == "yolo_detect":
+                    on_ok(
+                        {
+                            "task": "detect",
+                            "boxes": [
+                                {"label": "bag", "class_id": 2, "confidence": 0.8, "bbox": [5.0, 5.0, 20.0, 20.0]}
+                            ],
+                        }
+                    )
+                elif provider == "yolo_pose":
+                    points = [[20.0 + i, 12.0 + i * 0.5, 0.9] for i in range(17)]
+                    on_ok(
+                        {
+                            "task": "pose",
+                            "detections": [
+                                {"label": "person", "class_id": 0, "confidence": 0.7, "bbox": [10.0, 8.0, 42.0, 42.0], "keypoints": points}
+                            ],
+                        }
+                    )
+
+            def stop(self, silent=False):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                window.model_service.stop(silent=True)
+                fake = FakeService()
+                window.model_service = fake
+
+                window._run_yolo_current("detect")
+                self.assertEqual(fake.calls[-1][0], "yolo_detect")
+                extras = [it for it in window.items if it.is_extra]
+                self.assertEqual(len(extras), 1)
+                self.assertEqual((extras[0].source, extras[0].class_name), ("yolo_detect", "bag"))
+                self.assertAlmostEqual(extras[0].score, 0.8)
+                self.assertFalse(window._ai_busy)
+
+                window._run_yolo_current("pose")
+                self.assertEqual(fake.calls[-1][0], "yolo_pose")
+                skeleton_extras = [it for it in window.items if it.is_extra and it.kind == KIND_SKELETON]
+                self.assertEqual(len(skeleton_extras), 1)
+                self.assertEqual(skeleton_extras[0].source, "yolo_pose")
+                self.assertEqual(skeleton_extras[0].title, "person 2")
+                self.assertEqual(len(skeleton_extras[0].keypoints), 17)
+                self.assertEqual(skeleton_extras[0].keypoints[0], [20.0, 12.0, 0.9])
+                self.assertEqual(len([it for it in window.items if it.is_extra]), 2)
+
+                # Manual box drawing: drag inside the canvas triggers QInputDialog for the class name.
+                self.assertTrue(window.btnAddBox.isEnabled())
+                window._begin_add_box()
+                self.assertTrue(window.canvas.is_drawing_box())
+                start = window.canvas._to_view(30.0, 20.0)
+                end = window.canvas._to_view(50.0, 40.0)
+                press = QMouseEvent(QEvent.MouseButtonPress, start, window.canvas.mapToGlobal(start.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                move = QMouseEvent(QEvent.MouseMove, end, window.canvas.mapToGlobal(end.toPoint()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, end, window.canvas.mapToGlobal(end.toPoint()), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+                with umock.patch.object(QInputDialog, "getText", return_value=("cone", True)):
+                    window.canvas.mousePressEvent(press)
+                    window.canvas.mouseMoveEvent(move)
+                    window.canvas.mouseReleaseEvent(release)
+                    self.app.processEvents()
+                manual = [it for it in window.items if it.is_extra and it.source == "manual"]
+                self.assertEqual(len(manual), 1)
+                manual_item = manual[0]
+                self.assertEqual(manual_item.class_name, "cone")
+                self.assertEqual(manual_item.title, "object cone #3")
+                self.assertIsNone(manual_item.score)
+                self.assertEqual(manual_item.status, STATUS_PENDING)
+                self.assertAlmostEqual(manual_item.bbox[0], 30.0, places=1)
+                self.assertAlmostEqual(manual_item.bbox[2], 50.0, places=1)
+                self.assertEqual(window.selected_id, manual_item.id)
+                self.assertTrue(window.btnEditClass.isEnabled())
+
+                with umock.patch.object(QInputDialog, "getText", return_value=("traffic cone", True)):
+                    window._edit_selected_class()
+                edited = window._item_by_id(manual_item.id)
+                self.assertEqual(edited.class_name, "traffic cone")
+                self.assertEqual(edited.title, "object traffic cone #3")
+                self.assertEqual(window.project.extras[manual_item.id]["label_name"], "traffic cone")
+
+                # Edit raw object class name.
+                raw_id = "obj:0:0:3:0"
+                window._select_item(raw_id)
+                self.assertTrue(window.btnEditClass.isEnabled())
+                with umock.patch.object(QInputDialog, "getText", return_value=("box", True)):
+                    window._edit_selected_class()
+                raw_item = window._item_by_id(raw_id)
+                self.assertEqual(raw_item.class_name, "box")
+                self.assertEqual(raw_item.title, "object box #3")
+                self.assertTrue(window.btnRevert.isEnabled())
+                window._revert_selected()
+                raw_again = window._item_by_id(raw_id)
+                self.assertEqual(raw_again.class_name, None)
+                self.assertEqual(raw_again.title, "object 0 #3")
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+            saved = OverlayProject(project_path)
+            self.assertTrue(any(entry.get("source") == "manual" for entry in saved.extras.values()))
+
+    def test_batch_job_groups_yolo_providers(self):
+        from labelpaw.mcrec.batch_job import BatchPrelabelJob
+
+        class FullSyncService:
+            def __init__(self):
+                self.providers = []
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.providers.append(provider)
+                points = [[22.0 + i, 12.0 + i * 0.5, 0.9] for i in range(17)]
+                if provider == "sapiens2":
+                    on_ok({"instances": [{"id": inst["id"], "keypoints": points} for inst in payload["instances"]]})
+                elif provider == "yolo_pose":
+                    on_ok({"detections": [{"label": "person", "class_id": 0, "confidence": 0.8, "bbox": [10, 8, 42, 42], "keypoints": points}]})
+                elif provider == "yolo_detect":
+                    on_ok({"boxes": [{"label": "bag", "class_id": 1, "confidence": 0.7, "bbox": [5, 6, 20, 24]}]})
+                else:
+                    on_ok({"boxes": [{"label": "box", "bbox": [30, 30, 44, 44]}]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            service = FullSyncService()
+            finished, failed = [], []
+            job = BatchPrelabelJob(
+                session, project, service,
+                {
+                    "start_frame": 0,
+                    "end_frame": 0,
+                    "frame_step": 1,
+                    "cameras": [0],
+                    "run_sapiens2": True,
+                    "run_yolo_pose": True,
+                    "run_yolo_detect": True,
+                    "run_locate": True,
+                    "categories": ["box"],
+                },
+            )
+            job.finished.connect(finished.append)
+            job.failed.connect(failed.append)
+            job.start()
+            self.assertEqual(failed, [])
+            self.assertEqual(service.providers, ["sapiens2", "yolo_pose", "yolo_detect", "locateanything"])
+            self.assertEqual(len(finished), 1)
+            summary = finished[0]
+            self.assertEqual(summary["total_tasks"], 4)
+            self.assertEqual(summary["completed"], 4)
+            self.assertEqual(summary["sapiens_applied"], 1)
+            self.assertEqual(summary["yolo_pose_added"], 1)
+            self.assertEqual(summary["yolo_detect_added"], 1)
+            self.assertEqual(summary["locate_added"], 1)
+            self.assertTrue(summary["run_yolo_detect"] and summary["run_yolo_pose"])
+            self.assertEqual(project.get_entry("sk:0:0:7:0")["source"], "sapiens2")
+            self.assertEqual(len(project.extras), 3)
+            self.assertEqual({entry["source"] for entry in project.extras.values()}, {"yolo_pose", "yolo_detect", "locateanything"})
+
+    def test_batch_resume_skips_completed_model_tasks(self):
+        from labelpaw.mcrec.batch_job import BatchPrelabelJob
+
+        class LocateSync:
+            def __init__(self):
+                self.images = []
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.images.append(os.path.basename(payload["image_path"]))
+                on_ok({"boxes": [{"label": "box", "bbox": [5.0, 5.0, 20.0, 20.0]}]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            base_options = {
+                "start_frame": 0,
+                "end_frame": 1,
+                "frame_step": 1,
+                "cameras": [0],
+                "run_sapiens2": False,
+                "run_locate": True,
+                "categories": ["box"],
+            }
+            first_service = LocateSync()
+            finished = []
+            job = BatchPrelabelJob(session, project, first_service, base_options)
+            job.finished.connect(finished.append)
+            job.start()
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(first_service.images, ["000000.png", "000001.png"])
+            self.assertEqual(project.batch_done_keys("locateanything"), {"0:0", "1:0"})
+            self.assertEqual(len(project.extras), 2)
+
+            # Same range with resume: everything already done -> zero requests.
+            second_service = LocateSync()
+            finished2 = []
+            job2 = BatchPrelabelJob(session, project, second_service, dict(base_options, resume=True))
+            job2.finished.connect(finished2.append)
+            job2.start()
+            self.assertEqual(second_service.images, [])
+            self.assertEqual(len(finished2), 1)
+            self.assertEqual(finished2[0]["resumed_skipped"], 2)
+            self.assertEqual(finished2[0]["total_tasks"], 0)
+            self.assertEqual(finished2[0]["completed"], 0)
+
+            # Extended range: only the new frame 2 is sent to the model.
+            third_service = LocateSync()
+            finished3 = []
+            job3 = BatchPrelabelJob(session, project, third_service, dict(base_options, end_frame=2, resume=True))
+            job3.finished.connect(finished3.append)
+            job3.start()
+            self.assertEqual(third_service.images, ["000002.png"])
+            self.assertEqual(finished3[0]["resumed_skipped"], 2)
+            self.assertEqual(finished3[0]["total_tasks"], 1)
+            self.assertEqual(finished3[0]["completed"], 1)
+            self.assertEqual(len(project.extras), 3)
+            project.save()
+            reloaded = OverlayProject(project.path)
+            self.assertEqual(reloaded.batch_done_keys("locateanything"), {"0:0", "1:0", "2:0"})
+
     def test_window_batch_cancel_keeps_window_usable(self):
         from labelpaw.mcrec.window import McrecReviewWindow
 
@@ -1164,7 +1726,7 @@ class ReviewWindowSmokeTests(unittest.TestCase):
                 window.model_service = fake
                 options = {
                     "start_frame": 0,
-                    "end_frame": 0,
+                    "end_frame": 1,
                     "cameras": [0],
                     "run_sapiens2": True,
                     "run_locate": False,
@@ -1177,6 +1739,18 @@ class ReviewWindowSmokeTests(unittest.TestCase):
                 self.assertFalse(window.btnBatchPrelabel.isEnabled())
                 self.assertEqual(len(fake.pending), 1)
 
+                # First task completes while batch is still active -> live refresh of current view.
+                provider, payload, on_ok, on_err = fake.pending[0]
+                first_points = [[30.0 + i, 20.0 + i, 0.9] for i in range(17)]
+                on_ok({"instances": [{"id": inst["id"], "keypoints": first_points} for inst in payload["instances"]]})
+                self.app.processEvents()
+                self.assertIsNotNone(window._batch_job)
+                self.assertTrue(window._batch_job.is_active())
+                self.assertEqual(len(fake.pending), 2)
+                live_item = window._item_by_id("sk:0:0:7:0")
+                self.assertEqual(live_item.source, "sapiens2")
+                self.assertEqual(live_item.keypoints[0], [30.0, 20.0, 0.9])
+
                 window._cancel_batch()
                 self.assertIsNone(window._batch_job)
                 self.assertIsNone(window._batch_dialog)
@@ -1184,10 +1758,10 @@ class ReviewWindowSmokeTests(unittest.TestCase):
                 self.assertTrue(fake.stopped)
                 self.assertTrue(window.btnBatchPrelabel.isEnabled())
                 self.assertIn("已取消", window.lblStatus.text())
-                # Late response after cancel must be ignored.
-                provider, payload, on_ok, on_err = fake.pending[0]
-                on_ok({"instances": [{"id": inst["id"], "keypoints": [[30.0 + i, 20.0 + i, 0.9] for i in range(17)]} for inst in payload["instances"]]})
-                self.assertIsNone(window.project.get_entry("sk:0:0:7:0"))
+                # Late response for the second task after cancel must be ignored.
+                provider2, payload2, on_ok2, on_err2 = fake.pending[1]
+                on_ok2({"instances": [{"id": inst["id"], "keypoints": [[40.0 + i, 25.0 + i, 0.9] for i in range(17)]} for inst in payload2["instances"]]})
+                self.assertIsNone(window.project.get_entry("sk:1:0:15:0"))
                 # Window can start another operation afterwards.
                 self.assertTrue(window._start_batch(options))
                 self.assertIsNotNone(window._batch_job)

@@ -37,7 +37,6 @@ from TrainingPlatform.ui.main_window import MainWindow as TrainingPlatformWindow
 import cv2
 import numpy as np
 from PIL import Image
-import torch
 try:
     from ui.author_info import AuthorInfoDialog
 except ImportError:
@@ -75,6 +74,11 @@ class SamBatchWorker(QThread):
     def run(self):
         total = len(self.img_paths)
         processed = 0
+        try:
+            import torch
+        except ImportError as exc:
+            self.error.emit(f"SAM3 批量提示词标注需要 torch 环境: {exc}")
+            return
 
         try:
             for idx, img_path in enumerate(self.img_paths):

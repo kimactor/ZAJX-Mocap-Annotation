@@ -34,6 +34,7 @@ MIN_BOX_SIZE = 2.0
 class FrameCanvas(QWidget):
     selectionChanged = Signal(str)
     itemEdited = Signal(str, object)
+    boxDrawn = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -49,6 +50,9 @@ class FrameCanvas(QWidget):
         self._show_rejected = False
         self._placing_joint: Optional[tuple[str, int]] = None
         self._drag: Optional[dict] = None
+        self._box_mode = False
+        self._box_start: Optional[QPointF] = None
+        self._box_current: Optional[QPointF] = None
         self._image_rect = QRectF()
         self._scale = 1.0
 
@@ -57,6 +61,10 @@ class FrameCanvas(QWidget):
         self._image = image
         self._drag = None
         self._placing_joint = None
+        self._box_mode = False
+        self._box_start = None
+        self._box_current = None
+        self.unsetCursor()
         self.update()
 
     def set_items(self, items: list[ReviewItem]) -> None:
@@ -99,6 +107,26 @@ class FrameCanvas(QWidget):
 
     def placing_joint(self) -> Optional[tuple[str, int]]:
         return self._placing_joint
+
+    def begin_box_draw(self) -> None:
+        self._placing_joint = None
+        self._drag = None
+        self._box_mode = True
+        self._box_start = None
+        self._box_current = None
+        self.setCursor(Qt.CrossCursor)
+        self.update()
+
+    def cancel_box_draw(self) -> None:
+        if self._box_mode or self._box_start is not None:
+            self._box_mode = False
+            self._box_start = None
+            self._box_current = None
+            self.unsetCursor()
+            self.update()
+
+    def is_drawing_box(self) -> bool:
+        return self._box_mode
 
     # ---------- geometry helpers ----------
     def _image_size(self) -> tuple[float, float]:
@@ -170,7 +198,35 @@ class FrameCanvas(QWidget):
         selected = next((item for item in visible if item.id == self._selected_id), None)
         if selected is not None:
             self._draw_item(painter, selected, selected=True)
+        self._draw_box_preview(painter)
         self._draw_place_hint(painter)
+        if self._box_mode:
+            self._draw_top_hint(painter, "按住左键拖动绘制新物体框（Esc 取消）")
+
+    def _draw_box_preview(self, painter: QPainter) -> None:
+        if not self._box_mode or self._box_start is None or self._box_current is None:
+            return
+        p1 = self._to_view(self._box_start.x(), self._box_start.y())
+        p2 = self._to_view(self._box_current.x(), self._box_current.y())
+        rect = QRectF(p1, p2).normalized()
+        pen = QPen(QColor("#22d3ee"), 2.0, Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(QBrush(QColor(34, 211, 238, 40)))
+        painter.drawRect(rect)
+
+    def _draw_top_hint(self, painter: QPainter, text: str) -> None:
+        font = QFont("Microsoft YaHei UI", 10)
+        font.setBold(True)
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        w = metrics.horizontalAdvance(text) + 24
+        h = metrics.height() + 12
+        rect = QRectF((self.width() - w) / 2.0, 10.0, w, h)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(14, 116, 144, 235)))
+        painter.drawRoundedRect(rect, 6, 6)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(rect, Qt.AlignCenter, text)
 
     def _status_color(self, item: ReviewItem) -> QColor:
         if item.status == STATUS_REJECTED:
@@ -266,7 +322,10 @@ class FrameCanvas(QWidget):
 
     def _draw_caption(self, painter: QPainter, item: ReviewItem, color: QColor, selected: bool) -> None:
         score_text = f"{item.score:.2f}" if item.score is not None else "VLM"
-        caption = f"{item.title}  {score_text}  {STATUS_LABELS.get(item.status, item.status)}"
+        title = item.title
+        if item.kind == KIND_SKELETON and item.global_person_id is not None:
+            title = f"{title} · 全局#{item.global_person_id}"
+        caption = f"{title}  {score_text}  {STATUS_LABELS.get(item.status, item.status)}"
         if item.edited:
             caption += " *"
         font = QFont("Microsoft YaHei UI", 9)
@@ -359,6 +418,15 @@ class FrameCanvas(QWidget):
             return
         self._update_layout()
         pos = event.position()
+        if self._box_mode:
+            if not self._inside_image(pos):
+                return
+            img_pt = self._to_image(pos)
+            ix, iy = self._clamp_image(img_pt.x(), img_pt.y())
+            self._box_start = QPointF(ix, iy)
+            self._box_current = QPointF(ix, iy)
+            self.update()
+            return
         if not self._inside_image(pos):
             self._select(None)
             return
@@ -415,6 +483,13 @@ class FrameCanvas(QWidget):
         }
 
     def mouseMoveEvent(self, event) -> None:
+        if self._box_mode and self._box_start is not None:
+            self._update_layout()
+            img_pt = self._to_image(event.position())
+            ix, iy = self._clamp_image(img_pt.x(), img_pt.y())
+            self._box_current = QPointF(ix, iy)
+            self.update()
+            return
         if self._drag is None:
             super().mouseMoveEvent(event)
             return
@@ -464,6 +539,24 @@ class FrameCanvas(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._box_mode:
+            start = self._box_start
+            self._box_mode = False
+            self._box_start = None
+            self._box_current = None
+            self.unsetCursor()
+            if start is not None:
+                self._update_layout()
+                img_pt = self._to_image(event.position())
+                ix, iy = self._clamp_image(img_pt.x(), img_pt.y())
+                x1, x2 = sorted((start.x(), ix))
+                y1, y2 = sorted((start.y(), iy))
+                self.update()
+                if x2 - x1 >= 2.0 and y2 - y1 >= 2.0:
+                    self.boxDrawn.emit([x1, y1, x2, y2])
+                    return
+            self.update()
+            return
         drag = self._drag
         self._drag = None
         if drag is None:

@@ -43,6 +43,8 @@ class BatchPrelabelDialog(QDialog):
         current_frame: int,
         cameras: list[int],
         default_query: str = "person</c>box",
+        yolo_detect_available: bool = False,
+        yolo_pose_available: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -56,8 +58,8 @@ class BatchPrelabelDialog(QDialog):
         root = QVBoxLayout(self)
         intro = QLabel(
             "在后台按帧范围和相机批量运行模型。结果只作为待确认预标注写入校对项目：\n"
-            "Sapiens2 只更新“待确认”的骨架关键点（会覆盖这些骨架现有的待确认关键点）；\n"
-            "LocateAnything3B 为该相机帧添加物体建议，并替换上次未确认的 LocateAnything 建议；已确认结果都不会被覆盖。"
+            "Sapiens2 只更新“待确认”的骨架关键点；LocateAnything3B / YOLO 检测添加物体建议；YOLO 姿态添加骨架建议；\n"
+            "同一来源上次未确认的建议会被替换，已确认结果都不会被覆盖。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #94a3b8; font-size: 12px;")
@@ -114,6 +116,8 @@ class BatchPrelabelDialog(QDialog):
         step_row.addStretch(1)
         form.addRow("帧步长:", step_row)
 
+        models_box = QVBoxLayout()
+        models_box.setSpacing(5)
         models_row = QHBoxLayout()
         models_row.setSpacing(14)
         self.chk_sapiens = QCheckBox("Sapiens2 重标骨架")
@@ -123,7 +127,29 @@ class BatchPrelabelDialog(QDialog):
         models_row.addWidget(self.chk_sapiens)
         models_row.addWidget(self.chk_locate)
         models_row.addStretch(1)
-        form.addRow("运行模型:", models_row)
+        yolo_row = QHBoxLayout()
+        yolo_row.setSpacing(14)
+        self.chk_yolo_detect = QCheckBox("YOLO 检测")
+        self.chk_yolo_detect.setChecked(bool(yolo_detect_available))
+        if not yolo_detect_available:
+            self.chk_yolo_detect.setEnabled(False)
+            self.chk_yolo_detect.setToolTip("请先在“模型设置”中配置 YOLO 检测权重和 Python 环境")
+        self.chk_yolo_pose = QCheckBox("YOLO 姿态")
+        self.chk_yolo_pose.setChecked(bool(yolo_pose_available))
+        if not yolo_pose_available:
+            self.chk_yolo_pose.setEnabled(False)
+            self.chk_yolo_pose.setToolTip("请先在“模型设置”中配置 YOLO 姿态权重和 Python 环境")
+        yolo_row.addWidget(self.chk_yolo_detect)
+        yolo_row.addWidget(self.chk_yolo_pose)
+        yolo_row.addStretch(1)
+        models_box.addLayout(models_row)
+        models_box.addLayout(yolo_row)
+        form.addRow("运行模型:", models_box)
+
+        self.chk_resume = QCheckBox("断点续跑：跳过本项目已成功处理过的同类任务（更换模型权重或查询类别后请取消勾选）")
+        self.chk_resume.setChecked(True)
+        self.chk_resume.setToolTip("按“模型 + 帧 + 相机”记录成功完成的任务；取消或失败后再次运行相同任务时自动跳过，已确认/人工修改结果不会被覆盖")
+        form.addRow("续跑:", self.chk_resume)
 
         self.edit_query = QLineEdit(default_query or "person</c>box")
         self.edit_query.setPlaceholderText("person</c>box")
@@ -149,6 +175,8 @@ class BatchPrelabelDialog(QDialog):
             self.spin_step.valueChanged,
             self.chk_sapiens.toggled,
             self.chk_locate.toggled,
+            self.chk_yolo_detect.toggled,
+            self.chk_yolo_pose.toggled,
         ):
             signal.connect(self._update_summary)
         self._update_summary()
@@ -165,7 +193,12 @@ class BatchPrelabelDialog(QDialog):
         step = max(1, self.spin_step.value())
         frame_count = (end - start) // step + 1 if end >= start else 0
         cam_count = sum(1 for check in self.cam_checks.values() if check.isChecked())
-        models = int(self.chk_sapiens.isChecked()) + int(locate_on)
+        models = (
+            int(self.chk_sapiens.isChecked())
+            + int(locate_on)
+            + int(self.chk_yolo_detect.isChecked())
+            + int(self.chk_yolo_pose.isChecked())
+        )
         requests = frame_count * cam_count * models
         step_text = f"（步长 {step}）" if step > 1 else ""
         lines = [
@@ -186,7 +219,10 @@ class BatchPrelabelDialog(QDialog):
         if not self._selected_cameras():
             QMessageBox.warning(self, "未选择相机", "请至少勾选一个相机。")
             return
-        if not self.chk_sapiens.isChecked() and not self.chk_locate.isChecked():
+        if not any(
+            check.isChecked()
+            for check in (self.chk_sapiens, self.chk_locate, self.chk_yolo_detect, self.chk_yolo_pose)
+        ):
             QMessageBox.warning(self, "未选择模型", "请至少勾选一个要运行的模型。")
             return
         if self.chk_locate.isChecked() and not categories_from_text(self.edit_query.text()):
@@ -200,7 +236,10 @@ class BatchPrelabelDialog(QDialog):
             "end_frame": int(self.spin_end.value()),
             "cameras": self._selected_cameras(),
             "frame_step": int(self.spin_step.value()),
+            "resume": bool(self.chk_resume.isChecked()),
             "run_sapiens2": bool(self.chk_sapiens.isChecked()),
             "run_locate": bool(self.chk_locate.isChecked()),
+            "run_yolo_detect": bool(self.chk_yolo_detect.isChecked()),
+            "run_yolo_pose": bool(self.chk_yolo_pose.isChecked()),
             "categories": categories_from_text(self.edit_query.text()),
         }
