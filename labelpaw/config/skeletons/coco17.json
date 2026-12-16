@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "coco17",
+  "name": "COCO-17",
+  "description": "COCO 17-keypoint human pose used by MCRec 2D skeleton results",
+  "keypoints": [
+    {"name": "nose", "display_name": "鼻", "color": "#FF4D4F"},
+    {"name": "left_eye", "display_name": "左眼", "color": "#FF7A45"},
+    {"name": "right_eye", "display_name": "右眼", "color": "#FFA940"},
+    {"name": "left_ear", "display_name": "左耳", "color": "#FFC53D"},
+    {"name": "right_ear", "display_name": "右耳", "color": "#FFD666"},
+    {"name": "left_shoulder", "display_name": "左肩", "color": "#73D13D"},
+    {"name": "right_shoulder", "display_name": "右肩", "color": "#95DE64"},
+    {"name": "left_elbow", "display_name": "左肘", "color": "#36CFC9"},
+    {"name": "right_elbow", "display_name": "右肘", "color": "#5CDBD3"},
+    {"name": "left_wrist", "display_name": "左腕", "color": "#40A9FF"},
+    {"name": "right_wrist", "display_name": "右腕", "color": "#69C0FF"},
+    {"name": "left_hip", "display_name": "左髋", "color": "#597EF7"},
+    {"name": "right_hip", "display_name": "右髋", "color": "#85A5FF"},
+    {"name": "left_knee", "display_name": "左膝", "color": "#9254DE"},
+    {"name": "right_knee", "display_name": "右膝", "color": "#B37FEB"},
+    {"name": "left_ankle", "display_name": "左踝", "color": "#F759AB"},
+    {"name": "right_ankle", "display_name": "右踝", "color": "#FF85C0"}
+  ],
+  "edges": [
+    [15, 13], [13, 11], [16, 14], [14, 12],
+    [11, 12], [5, 11], [6, 12], [5, 6],
+    [5, 7], [6, 8], [7, 9], [8, 10],
+    [1, 2], [0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6]
+  ]
+}

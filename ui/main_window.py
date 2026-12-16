@@ -839,3 +839,11 @@ class Ui_MainWindow(object):
         self.btnDatasetTool.setIconSize(QSize(24, 24))
         self.btnDatasetTool.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.toolBar.addWidget(self.btnDatasetTool)
+
+        self.btnMcrecReview = QPushButton(self.set_icon_color(QIcon("ui/icon/关键点.svg"), _ic), "MCRec 校对")
+        self.btnMcrecReview.setCursor(Qt.PointingHandCursor)
+        self.btnMcrecReview.setObjectName("btnMcrecReview")
+        self.btnMcrecReview.setToolTip("MCRec 多视角帧校对（预标注 → 人工确认）")
+        self.btnMcrecReview.setIconSize(QSize(24, 24))
+        self.btnMcrecReview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.toolBar.addWidget(self.btnMcrecReview)

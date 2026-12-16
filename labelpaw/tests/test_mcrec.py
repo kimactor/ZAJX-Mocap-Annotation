@@ -1,0 +1,1490 @@
+# -*- coding: utf-8 -*-
+"""Tests for the MCRec session reader, skeleton schemas and overlay project."""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import struct
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+
+from labelpaw.mcrec.project import (
+    KIND_OBJECT,
+    KIND_SKELETON,
+    STATUS_CONFIRMED,
+    STATUS_PENDING,
+    STATUS_REJECTED,
+    OverlayProject,
+    ProjectFormatError,
+    frame_status_counts,
+    items_for_camera,
+    pad_keypoints,
+)
+from labelpaw.mcrec.export_yolo import ExportError, export_yolo_dataset
+from labelpaw.mcrec.prelabel import (
+    apply_locateanything_result,
+    apply_sapiens2_result,
+    categories_from_text,
+    default_batch_frame_range,
+    prepare_sapiens2_request,
+)
+from labelpaw.mcrec.providers.locate_parsing import normalize_categories, parse_answer
+from labelpaw.mcrec.providers.model_config import (
+    ModelSettings,
+    load_model_settings,
+    save_model_settings,
+)
+from labelpaw.mcrec.session import MCRecFormatError, MCRecSession, default_project_path
+from labelpaw.mcrec.skeletons import load_schemas, parse_schema
+
+def _dump(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def _write_blank_png(path: str, width: int = 64, height: int = 48) -> None:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes([51, 65, 85]) * width for _ in range(height))
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def _coco_keypoints(count: int = 17, confidence: float = 0.8) -> list[dict]:
+    return [{"x": 15.0 + i, "y": 12.0 + i * 0.5, "c": confidence} for i in range(count)]
+
+
+def _pose_entry(cam_id: int, detections: list[dict]) -> dict:
+    return {"cam_id": cam_id, "detections": detections}
+
+
+def _object_detection(track_id: int = 3, label: int = 0, confidence: float = 0.88) -> dict:
+    return {
+        "aabb": [6.0, 8.0, 22.0, 26.0],
+        "angle_rad": 0.0,
+        "confidence": confidence,
+        "corners": [[6.0, 8.0], [22.0, 8.0], [22.0, 26.0], [6.0, 26.0]],
+        "height": 18.0,
+        "label": label,
+        "track_id": track_id,
+        "width": 16.0,
+    }
+
+
+def make_recording(root: str, write_images: bool = False, custom_kpt_count: int | None = None) -> str:
+    session_dir = os.path.join(root, "MCRec_test")
+    meta = {
+        "camera_count": 2,
+        "camera_serials": ["A", "B"],
+        "image_channels": 1,
+        "image_format": "png",
+        "image_height": 48,
+        "image_width": 64,
+        "record_images": True,
+        "record_object": True,
+        "record_skeleton": True,
+        "recording_date": "2026-12-16T12:00:00",
+        "software_version": "MCIS@ZAJX test",
+        "topology": 22,
+        "total_frames": 3,
+    }
+    _dump(os.path.join(session_dir, "recording_meta.json"), meta)
+    for cam in (0, 1):
+        os.makedirs(os.path.join(session_dir, f"cam_{cam}"), exist_ok=True)
+        if write_images:
+            for frame in range(3):
+                _write_blank_png(os.path.join(session_dir, f"cam_{cam}", f"{frame:06d}.png"))
+
+    # frame 0: one skeleton detection in cam 0, one object detection in cam 0.
+    sk0 = {
+        "camera_count": 2,
+        "detected_camera_count": 1,
+        "detected_person_count": 1,
+        "frame_id": 0,
+        "has_frame_batch": True,
+        "minimum_camera_count": 3,
+        "poses_2d": [
+            _pose_entry(0, [{"person_id": 7, "bbox": [10.0, 8.0, 40.0, 40.0], "keypoints": _coco_keypoints(17, 0.8)}]),
+            _pose_entry(1, []),
+        ],
+        "reconstruction_status": "insufficient_views",
+        "skeletons_3d": [],
+        "source_frames": [{"cam_id": 0, "frame_id": 100, "timestamp": 1000}, {"cam_id": 1, "frame_id": 100, "timestamp": 1001}],
+        "topology": 22,
+    }
+    _dump(os.path.join(session_dir, "skeleton", "frame_000000.json"), sk0)
+
+    obj0 = {
+        "camera_count": 2,
+        "detected_camera_count": 1,
+        "detected_object_count": 1,
+        "frame_id": 0,
+        "object_status": "detected",
+        "objects_2d": [
+            {"cam_id": 0, "detections": [_object_detection()]},
+            {"cam_id": 1, "detections": []},
+        ],
+        "objects_3d": [{"track_id": 2, "center": [1.0, 2.0, 3.0], "valid": True}],
+        "recorder": "obj3d-v2",
+    }
+    _dump(os.path.join(session_dir, "object", "frame_000000.json"), obj0)
+
+    # frame 1: skeleton with optional custom keypoint count, no object file at all.
+    kpt_count = custom_kpt_count or 17
+    sk1 = {
+        "camera_count": 2,
+        "detected_camera_count": 2,
+        "detected_person_count": 2,
+        "frame_id": 1,
+        "poses_2d": [
+            _pose_entry(0, [{"person_id": 15, "bbox": [12.0, 6.0, 44.0, 42.0], "keypoints": _coco_keypoints(kpt_count, 0.5)}]),
+            _pose_entry(1, [{"person_id": 3, "bbox": [8.0, 5.0, 30.0, 36.0], "keypoints": _coco_keypoints(kpt_count, 0.6)}]),
+        ],
+        "reconstruction_status": "reconstructed",
+        "skeletons_3d": [
+            {"person_id": 17, "camera_links": [15, 3], "joints": [{"x": 0.0, "y": 1.0, "z": 2.0}] * 22}
+        ],
+        "topology": 22,
+    }
+    _dump(os.path.join(session_dir, "skeleton", "frame_000001.json"), sk1)
+
+    # frame 2: empty detections with an object file present.
+    sk2 = {
+        "camera_count": 2,
+        "frame_id": 2,
+        "poses_2d": [_pose_entry(0, []), _pose_entry(1, [])],
+        "reconstruction_status": "no_2d_person",
+        "skeletons_3d": [],
+        "topology": 22,
+    }
+    _dump(os.path.join(session_dir, "skeleton", "frame_000002.json"), sk2)
+    obj2 = {
+        "camera_count": 2,
+        "detected_object_count": 0,
+        "frame_id": 2,
+        "object_status": "no_object",
+        "objects_2d": [{"cam_id": 0, "detections": []}, {"cam_id": 1, "detections": []}],
+        "objects_3d": [],
+    }
+    _dump(os.path.join(session_dir, "object", "frame_000002.json"), obj2)
+    return session_dir
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_reads_meta_cameras_and_frames(self):
+        session_dir = make_recording(self.root)
+        session = MCRecSession(session_dir)
+        self.assertEqual(session.cameras, [0, 1])
+        self.assertEqual(session.total_frames, 3)
+        self.assertEqual(session.topology, 22)
+        self.assertEqual((session.image_width, session.image_height), (64, 48))
+        self.assertEqual(session.name, "MCRec_test")
+
+    def test_invalid_directory_raises(self):
+        with self.assertRaises(MCRecFormatError):
+            MCRecSession(self.root)
+
+    def test_parses_skeleton_and_object_results(self):
+        session = MCRecSession(make_recording(self.root))
+        frame = session.load_frame(0)
+        self.assertTrue(frame.has_skeleton_file)
+        self.assertTrue(frame.has_object_file)
+        poses = frame.poses_by_cam[0]
+        self.assertEqual(len(poses), 1)
+        self.assertEqual(poses[0].person_id, 7)
+        self.assertEqual(poses[0].bbox, [10.0, 8.0, 40.0, 40.0])
+        self.assertEqual(len(poses[0].keypoints), 17)
+        self.assertEqual(poses[0].keypoints[0], [15.0, 12.0, 0.8])
+        self.assertEqual(frame.poses_by_cam[1], [])
+        self.assertEqual(frame.source_frames[1].frame_id, 100)
+        self.assertEqual(frame.source_frames[1].timestamp, 1001)
+
+        objects = frame.objects_by_cam[0]
+        self.assertEqual(len(objects), 1)
+        det = objects[0]
+        self.assertEqual(det.track_id, 3)
+        self.assertEqual(det.label, 0)
+        self.assertAlmostEqual(det.confidence, 0.88)
+        self.assertEqual(det.aabb, [6.0, 8.0, 22.0, 26.0])
+        self.assertEqual(len(det.corners), 4)
+        self.assertEqual(len(frame.objects_3d), 1)
+        self.assertEqual(frame.objects_3d[0].track_id, 2)
+
+    def test_missing_object_file_is_tolerated(self):
+        session = MCRecSession(make_recording(self.root))
+        frame = session.load_frame(1)
+        self.assertTrue(frame.has_skeleton_file)
+        self.assertFalse(frame.has_object_file)
+        self.assertEqual(frame.objects_by_cam[0], [])
+        self.assertEqual(frame.reconstruction_status, "reconstructed")
+        self.assertEqual(frame.skeletons_3d[0].person_id, 17)
+        self.assertEqual(len(frame.skeletons_3d[0].joints), 22)
+        self.assertEqual(frame.skeletons_3d[0].camera_links, [15, 3])
+
+    def test_custom_keypoint_count_is_preserved(self):
+        session = MCRecSession(make_recording(self.root, custom_kpt_count=21))
+        frame = session.load_frame(1)
+        self.assertEqual(len(frame.poses_by_cam[0][0].keypoints), 21)
+        self.assertEqual(len(frame.poses_by_cam[1][0].keypoints), 21)
+
+    def test_empty_objects_and_no_detections(self):
+        session = MCRecSession(make_recording(self.root))
+        frame = session.load_frame(2)
+        self.assertTrue(frame.has_object_file)
+        self.assertEqual(frame.object_status, "no_object")
+        self.assertEqual(frame.objects_by_cam[0], [])
+        self.assertEqual(frame.poses_by_cam[0], [])
+
+    def test_out_of_range_frame(self):
+        session = MCRecSession(make_recording(self.root))
+        with self.assertRaises(IndexError):
+            session.load_frame(3)
+
+    def test_default_project_path_is_outside_session(self):
+        session_dir = make_recording(self.root)
+        path = default_project_path(session_dir)
+        self.assertTrue(path.endswith(".labelpaw.json"))
+        self.assertIn("mcrec_projects", os.path.normpath(path).split(os.sep))
+        self.assertTrue(os.path.basename(path).startswith("MCRec_test_"))
+
+
+class SkeletonSchemaTests(unittest.TestCase):
+    def test_builtin_coco17(self):
+        schemas = load_schemas(user_dir="")
+        self.assertIn("coco17", schemas)
+        schema = schemas["coco17"]
+        self.assertEqual(schema.kpt_count, 17)
+        self.assertEqual(schema.keypoints[0].name, "nose")
+        self.assertEqual(schema.keypoints[5].name, "left_shoulder")
+        self.assertEqual(schema.keypoints[16].name, "right_ankle")
+        for a, b in schema.edges:
+            self.assertTrue(0 <= a < 17 and 0 <= b < 17)
+
+    def test_user_schema_overrides_and_supports_extra_joints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schema = {
+                "schema_version": 1,
+                "id": "coco17_plus",
+                "name": "COCO-17 + hands",
+                "keypoints": [{"name": f"j{i}"} for i in range(21)],
+                "edges": [[0, 1], [19, 20], [0, 999]],
+            }
+            _dump(os.path.join(tmp, "custom.json"), schema)
+            schemas = load_schemas(user_dir=tmp)
+            self.assertIn("coco17_plus", schemas)
+            custom = schemas["coco17_plus"]
+            self.assertEqual(custom.kpt_count, 21)
+            self.assertEqual(custom.edges, [(0, 1), (19, 20)])
+            self.assertNotEqual(custom.keypoint_color(20), "")
+
+    def test_invalid_schema_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _dump(os.path.join(tmp, "bad.json"), {"id": "bad", "keypoints": []})
+            schemas = load_schemas(user_dir=tmp)
+            self.assertNotIn("bad", schemas)
+            self.assertIn("coco17", schemas)
+
+
+class OverlayProjectTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        self.session_dir = make_recording(self.root)
+        self.session = MCRecSession(self.session_dir)
+        self.frame0 = self.session.load_frame(0)
+        self.project_path = os.path.join(self.root, "project.labelpaw.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_observation_ids_and_missing_entries(self):
+        project = OverlayProject(self.project_path)
+        items = items_for_camera(self.frame0, 0, project)
+        self.assertEqual([it.id for it in items], ["sk:0:0:7:0", "obj:0:0:3:0"])
+        self.assertEqual([it.kind for it in items], [KIND_SKELETON, KIND_OBJECT])
+        self.assertTrue(all(it.status == STATUS_PENDING for it in items))
+        self.assertFalse(any(it.edited for it in items))
+        self.assertEqual(items[0].raw_label, None)
+        self.assertEqual(items[1].raw_label, 0)
+
+    def test_status_lifecycle_and_pruning(self):
+        project = OverlayProject(self.project_path)
+        obs_id = "sk:0:0:7:0"
+        project.apply_status(obs_id, STATUS_CONFIRMED)
+        self.assertEqual(project.get_status(obs_id), STATUS_CONFIRMED)
+        self.assertIn(obs_id, project.items)
+        project.apply_status(obs_id, STATUS_REJECTED)
+        self.assertEqual(project.get_status(obs_id), STATUS_REJECTED)
+        project.apply_status(obs_id, STATUS_PENDING)
+        self.assertNotIn(obs_id, project.items)
+
+    def test_geometry_override_only_when_changed(self):
+        project = OverlayProject(self.project_path)
+        obs_id = "sk:0:0:7:0"
+        raw_bbox = [10.0, 8.0, 40.0, 40.0]
+        raw_kps = [[15.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+
+        project.apply_geometry(obs_id, raw_bbox, raw_kps, list(raw_bbox), [list(p) for p in raw_kps])
+        self.assertNotIn(obs_id, project.items)
+
+        edited_kps = [list(p) for p in raw_kps]
+        edited_kps[2] = [30.0, 20.0, 0.8]
+        project.apply_geometry(obs_id, raw_bbox, raw_kps, raw_bbox, edited_kps)
+        entry = project.get_entry(obs_id)
+        self.assertIsNone(entry.get("bbox"))
+        self.assertEqual(entry["keypoints"][2], [30.0, 20.0, 0.8])
+        self.assertTrue(entry["edited"])
+        self.assertEqual(entry["status"], STATUS_PENDING)
+
+        items = items_for_camera(self.frame0, 0, project)
+        self.assertEqual(items[0].keypoints[2], [30.0, 20.0, 0.8])
+        self.assertEqual(items[0].bbox, raw_bbox)
+        self.assertEqual(items[0].status, STATUS_PENDING)
+        self.assertTrue(items[0].edited)
+
+        # Confirming preserves the geometry override.
+        project.apply_status(obs_id, STATUS_CONFIRMED)
+        self.assertEqual(project.get_status(obs_id), STATUS_CONFIRMED)
+        self.assertEqual(project.get_entry(obs_id)["keypoints"][2], [30.0, 20.0, 0.8])
+
+        # Reverting geometry back to raw removes the override but keeps status.
+        project.apply_geometry(obs_id, raw_bbox, raw_kps, raw_bbox, raw_kps)
+        self.assertEqual(project.get_status(obs_id), STATUS_CONFIRMED)
+        self.assertNotIn("keypoints", project.get_entry(obs_id))
+        self.assertFalse(project.get_entry(obs_id)["edited"])
+
+    def test_padded_keypoints_and_custom_extra_joint(self):
+        project = OverlayProject(self.project_path)
+        obs_id = "sk:0:0:7:0"
+        raw_bbox = [10.0, 8.0, 40.0, 40.0]
+        raw_kps = [[15.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+        raw_padded = pad_keypoints(raw_kps, 19)
+        edited = pad_keypoints(raw_kps, 19)
+        edited[17] = [25.0, 30.0, 1.0]
+        project.apply_geometry(obs_id, raw_bbox, raw_padded, raw_bbox, edited)
+        entry = project.get_entry(obs_id)
+        self.assertEqual(len(entry["keypoints"]), 19)
+        self.assertEqual(entry["keypoints"][17], [25.0, 30.0, 1.0])
+        self.assertIsNone(entry["keypoints"][18])
+
+    def test_object_geometry_override(self):
+        project = OverlayProject(self.project_path)
+        obs_id = "obj:0:0:3:0"
+        project.apply_geometry(obs_id, [6.0, 8.0, 22.0, 26.0], None, [7.0, 9.0, 24.0, 28.0], None, raw_has_keypoints=False)
+        items = items_for_camera(self.frame0, 0, project)
+        obj = next(it for it in items if it.kind == KIND_OBJECT)
+        self.assertEqual(obj.bbox, [7.0, 9.0, 24.0, 28.0])
+        self.assertTrue(obj.bbox_overridden)
+        self.assertIsNone(obj.keypoints)
+        self.assertEqual(obj.status, STATUS_PENDING)
+        # A pending geometry-only entry survives pruning.
+        self.assertIn(obs_id, project.items)
+
+    def test_save_reload_roundtrip(self):
+        project = OverlayProject(self.project_path, session_info={"name": "MCRec_test"})
+        project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
+        project.apply_status("obj:0:0:3:0", STATUS_REJECTED)
+        project.set_ui_state(frame_index=1, cam_id=1, schema_id="coco17")
+        project.save()
+        self.assertTrue(os.path.isfile(self.project_path))
+        self.assertFalse(os.path.exists(self.project_path + ".tmp"))
+
+        reloaded = OverlayProject(self.project_path)
+        self.assertEqual(reloaded.get_status("sk:0:0:7:0"), STATUS_CONFIRMED)
+        self.assertEqual(reloaded.get_status("obj:0:0:3:0"), STATUS_REJECTED)
+        self.assertEqual(reloaded.ui_state["frame_index"], 1)
+        self.assertEqual(reloaded.data["session"]["name"], "MCRec_test")
+
+    def test_corrupt_project_raises(self):
+        with open(self.project_path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with self.assertRaises(ProjectFormatError):
+            OverlayProject(self.project_path)
+
+    def test_frame_status_counts(self):
+        project = OverlayProject(self.project_path)
+        project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
+        items = items_for_camera(self.frame0, 0, project)
+        self.assertEqual(frame_status_counts(items), {STATUS_PENDING: 1, STATUS_CONFIRMED: 1, STATUS_REJECTED: 0})
+
+
+class ModelSettingsAndParsingTests(unittest.TestCase):
+    def test_model_settings_roundtrip_and_partial_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "models.json")
+            defaults = load_model_settings(path)
+            self.assertEqual(defaults.config_path, path)
+            self.assertTrue(defaults.sapiens2_checkpoint)
+            self.assertTrue(defaults.locateanything_model_dir)
+            self.assertEqual(defaults.device, "cuda:0")
+            _dump(path, {"sapiens2_checkpoint": "X:/custom/sapiens.safetensors", "device": "cpu"})
+            merged = load_model_settings(path)
+            self.assertEqual(merged.sapiens2_checkpoint, "X:/custom/sapiens.safetensors")
+            self.assertEqual(merged.device, "cpu")
+            self.assertEqual(merged.locateanything_model_dir, defaults.locateanything_model_dir)
+            merged.sapiens2_python = "X:/envs/sapiens2/python.exe"
+            saved_path = save_model_settings(merged)
+            self.assertEqual(saved_path, path)
+            with open(path, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertNotIn("config_path", saved)
+            self.assertEqual(saved["sapiens2_python"], "X:/envs/sapiens2/python.exe")
+            reloaded = load_model_settings(path)
+            self.assertEqual(reloaded.sapiens2_python, "X:/envs/sapiens2/python.exe")
+            self.assertEqual(reloaded.device, "cpu")
+
+    def test_locateanything_parse_answer(self):
+        raw = (
+            "<ref>person</ref><box><762><306><999><798></box>"
+            "<ref>box</ref><box>None</box>"
+            "<ref>bag</ref><box><100><100><200><200></box>"
+            "<ref>zero</ref><box><100><100><100><200></box>"
+            "<ref>short</ref><box><1><2></box><|im_end|>"
+        )
+        boxes = parse_answer(raw, 640, 512)
+        self.assertEqual(len(boxes), 2)
+        self.assertEqual(boxes[0]["label"], "person")
+        self.assertEqual(boxes[0]["bbox"], [487.68, 156.67, 639.36, 408.58])
+        self.assertEqual(boxes[1], {"label": "bag", "bbox": [64.0, 51.2, 128.0, 102.4]})
+        self.assertEqual(parse_answer("", 640, 512), [])
+        self.assertEqual(parse_answer("<ref>x</ref><box>None</box>", 640, 512), [])
+        self.assertEqual(normalize_categories("person</c> box,bag、cup"), ["person", "box", "bag", "cup"])
+        self.assertEqual(normalize_categories(["a", " b ", ""]), ["a", "b"])
+        self.assertEqual(normalize_categories(""), [])
+
+
+class PrelabelHelperTests(unittest.TestCase):
+    def test_default_batch_frame_range(self):
+        self.assertEqual(default_batch_frame_range(10, 100), (10, 39))
+        self.assertEqual(default_batch_frame_range(95, 100), (95, 99))
+        self.assertEqual(default_batch_frame_range(200, 100), (99, 99))
+        self.assertEqual(default_batch_frame_range(0, 0), (0, 0))
+        self.assertEqual(categories_from_text("person</c> box，bag、cup"), ["person", "box", "bag", "cup"])
+
+    def test_apply_sapiens2_only_to_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            sk_id = "sk:0:0:7:0"
+            items = items_for_camera(frame, 0, project)
+            instances, snapshot = prepare_sapiens2_request(items)
+            self.assertEqual(len(instances), 1)
+            points = [[20.0 + i, 10.0 + i * 0.5, 0.9] for i in range(17)]
+            result = {"instances": [{"id": sk_id, "keypoints": points}]}
+            applied, skipped = apply_sapiens2_result(project, snapshot, result)
+            self.assertEqual((applied, skipped), (1, 0))
+            entry = project.get_entry(sk_id)
+            self.assertEqual(entry["source"], "sapiens2")
+            self.assertEqual(entry["status"], STATUS_PENDING)
+            self.assertEqual(entry["keypoints"][0], [20.0, 10.0, 0.9])
+
+            # Confirmed and rejected targets are never overwritten.
+            for status in (STATUS_CONFIRMED, STATUS_REJECTED):
+                project.apply_status(sk_id, status)
+                before = copy.deepcopy(project.get_entry(sk_id).get("keypoints"))
+                applied, skipped = apply_sapiens2_result(project, snapshot, result)
+                self.assertEqual((applied, skipped), (0, 1))
+                self.assertEqual(project.get_entry(sk_id).get("keypoints"), before)
+                self.assertEqual(project.get_status(sk_id), status)
+
+            with self.assertRaises(ValueError):
+                apply_sapiens2_result(project, snapshot, "not-a-dict")
+
+    def test_apply_locateanything_replaces_pending_keeps_confirmed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            first = {"boxes": [{"label": "Person", "bbox": [5, 5, 20, 20]}, {"label": "bag", "bbox": [30, 30, 44, 44]}]}
+            added, removed = apply_locateanything_result(project, first, 0, 0, ["person", "box"])
+            self.assertEqual((added, removed), (2, 0))
+            extras = [it for it in items_for_camera(frame, 0, project) if it.is_extra]
+            self.assertEqual({it.class_name for it in extras}, {"person", "bag"})  # canonical query names
+            box_extra = next(it for it in extras if it.class_name == "person")
+            other = next(it for it in extras if it.id != box_extra.id)
+
+            project.apply_status(box_extra.id, STATUS_CONFIRMED)
+            project.apply_geometry(box_extra.id, box_extra.raw_bbox, None, [6.0, 6.0, 21.0, 21.0], None, raw_has_keypoints=False)
+            second = {"boxes": [{"label": "box", "bbox": [40, 40, 50, 50]}]}
+            added, removed = apply_locateanything_result(project, second, 0, 0, ["person", "box"])
+            self.assertEqual((added, removed), (1, 1))
+            self.assertNotIn(other.id, project.extras)
+            self.assertIn(box_extra.id, project.extras)
+            self.assertEqual(project.get_status(box_extra.id), STATUS_CONFIRMED)
+            self.assertEqual(project.extras[box_extra.id]["bbox"], [6.0, 6.0, 21.0, 21.0])
+            new_extra = [it for it in items_for_camera(frame, 0, project) if it.is_extra and it.id != box_extra.id][0]
+            self.assertEqual(new_extra.class_name, "box")
+            self.assertEqual(new_extra.raw_label, 1)
+            with self.assertRaises(ValueError):
+                apply_locateanything_result(project, None, 0, 0, ["box"])
+
+
+class ExtraItemsTests(unittest.TestCase):
+    def test_extra_object_lifecycle_and_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            path = os.path.join(tmp, "overlay.labelpaw.json")
+            project = OverlayProject(path)
+            extra_id = project.add_extra(
+                KIND_OBJECT, 0, 0, [5.0, 6.0, 20.0, 24.0],
+                label=2, label_name="bag", score=None, source="locateanything",
+            )
+            self.assertTrue(project.is_extra(extra_id))
+            items = items_for_camera(frame, 0, project)
+            extra = next(it for it in items if it.id == extra_id)
+            self.assertEqual(extra.title, "object bag #1")
+            self.assertEqual(extra.class_name, "bag")
+            self.assertIsNone(extra.score)
+            self.assertEqual(extra.source, "locateanything")
+            self.assertTrue(extra.is_extra)
+            self.assertEqual(extra.bbox, [5.0, 6.0, 20.0, 24.0])
+
+            project.apply_status(extra_id, STATUS_CONFIRMED)
+            self.assertEqual(project.get_status(extra_id), STATUS_CONFIRMED)
+            project.apply_status(extra_id, STATUS_PENDING)
+            self.assertIn(extra_id, project.extras)  # extras survive reset via prune
+            project.apply_geometry(extra_id, extra.raw_bbox, None, [7.0, 8.0, 22.0, 26.0], None, raw_has_keypoints=False)
+            self.assertTrue(project.extras[extra_id]["edited"])
+            items = items_for_camera(frame, 0, project)
+            self.assertEqual(next(it for it in items if it.id == extra_id).bbox, [7.0, 8.0, 22.0, 26.0])
+
+            project.apply_status(extra_id, STATUS_CONFIRMED)
+            other_extra = project.add_extra(KIND_OBJECT, 0, 0, [30.0, 30.0, 40.0, 40.0], label=0, source="locateanything")
+            removed = project.remove_extras(0, 0, source="locateanything")
+            self.assertEqual(removed, 1)
+            self.assertIn(extra_id, project.extras)
+            self.assertNotIn(other_extra, project.extras)
+            project.save()
+
+            reloaded = OverlayProject(path)
+            self.assertIn(extra_id, reloaded.extras)
+            self.assertEqual(reloaded.get_status(extra_id), STATUS_CONFIRMED)
+            items = items_for_camera(frame, 0, reloaded)
+            self.assertTrue(any(it.id == extra_id and it.status == STATUS_CONFIRMED for it in items))
+
+
+class YoloExportTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+        self.session_dir = make_recording(self.root, write_images=True)
+        self.session = MCRecSession(self.session_dir)
+        self.project = OverlayProject(os.path.join(self.root, "overlay.labelpaw.json"))
+        self.schemas = load_schemas(user_dir="")
+        self.coco17 = self.schemas["coco17"]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _out(self, name: str) -> str:
+        return os.path.join(self.root, name)
+
+    def test_detect_export_uses_confirmed_objects_and_edited_bbox(self):
+        obs_id = "obj:0:0:3:0"
+        self.project.apply_geometry(obs_id, [6.0, 8.0, 22.0, 26.0], None, [8.0, 10.0, 24.0, 28.0], None, raw_has_keypoints=False)
+        self.project.apply_status(obs_id, STATUS_CONFIRMED)
+        self.project.apply_status("sk:0:0:7:0", STATUS_REJECTED)
+
+        out_dir = self._out("out_detect")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17)
+
+        self.assertEqual(result.task, "detect")
+        self.assertEqual((result.train_images, result.val_images), (1, 0))
+        self.assertEqual(result.instances, 1)
+        self.assertEqual(result.class_names, ["class_0"])
+        self.assertEqual(result.label_map, {0: 0})
+        self.assertIsNone(result.kpt_shape)
+        self.assertEqual(result.yaml_path, os.path.join(out_dir, "data.yaml"))
+        label_path = os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt")
+        with open(label_path, encoding="utf-8") as f:
+            self.assertEqual(f.read().strip(), "0 0.250000 0.395833 0.250000 0.375000")
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "images", "train", "frame_000000_cam0.png")))
+        with open(os.path.join(out_dir, "images", "train", "frame_000000_cam0.png"), "rb") as src, open(
+            os.path.join(self.session_dir, "cam_0", "000000.png"), "rb"
+        ) as orig:
+            self.assertEqual(src.read(), orig.read())
+        self.assertEqual(os.listdir(os.path.join(out_dir, "images", "val")), [])
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertIn("train:", yaml_text)
+        self.assertIn("images/train", yaml_text)
+        self.assertIn("nc: 1", yaml_text)
+        self.assertIn("0: class_0", yaml_text)
+        self.assertNotIn("kpt_shape", yaml_text)
+
+    def test_pose_export_coco17_split_labels_and_visibility(self):
+        # Raw low-confidence keypoint 0 (0.2) must export with visibility 1.
+        sk_path = os.path.join(self.session_dir, "skeleton", "frame_000000.json")
+        with open(sk_path, encoding="utf-8") as f:
+            sk_data = json.load(f)
+        sk_data["poses_2d"][0]["detections"][0]["keypoints"][0]["c"] = 0.2
+        _dump(sk_path, sk_data)
+        self.session = MCRecSession(self.session_dir)
+        self.project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
+        self.project.apply_status("sk:1:0:15:0", STATUS_CONFIRMED)
+        self.project.apply_status("sk:1:1:3:0", STATUS_CONFIRMED)
+        self.project.apply_status("obj:0:0:3:0", STATUS_PENDING)
+
+        out_dir = self._out("out_pose")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "pose", schema=self.coco17, val_ratio=0.2)
+
+        self.assertEqual(result.task, "pose")
+        self.assertEqual((result.train_images, result.val_images), (1, 2))
+        self.assertEqual(result.instances, 3)
+        self.assertEqual(result.kpt_shape, [17, 3])
+        self.assertEqual(result.val_frames, 1)
+        self.assertEqual(result.class_names, ["person"])
+        # Frame 1 has two cameras and both stay in val; frame 0 is train.
+        val_labels = sorted(os.listdir(os.path.join(out_dir, "labels", "val")))
+        self.assertEqual(val_labels, ["frame_000001_cam0.txt", "frame_000001_cam1.txt"])
+        self.assertEqual(os.listdir(os.path.join(out_dir, "labels", "train")), ["frame_000000_cam0.txt"])
+
+        with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
+            tokens = f.read().strip().split()
+        self.assertEqual(len(tokens), 5 + 17 * 3)
+        self.assertEqual(tokens[0], "0")
+        self.assertEqual(tokens[1:5], ["0.390625", "0.500000", "0.468750", "0.666667"])
+        self.assertEqual(tokens[5:8], ["0.234375", "0.250000", "1"])
+        self.assertEqual(tokens[8:11], ["0.250000", "0.260417", "2"])
+        with open(os.path.join(out_dir, "labels", "val", "frame_000001_cam1.txt"), encoding="utf-8") as f:
+            self.assertEqual(len(f.read().strip().split()), 5 + 17 * 3)
+
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertTrue(result.yaml_path.endswith("data-pose.yaml"))
+        self.assertIn("train:", yaml_text)
+        self.assertIn("images/val", yaml_text)
+        self.assertIn("nc: 1", yaml_text)
+        self.assertIn("0: person", yaml_text)
+        self.assertIn("kpt_shape: [17, 3]", yaml_text)
+        self.assertIn("flip_idx:", yaml_text)
+
+    def test_detection_class_mapping_is_sorted_and_contiguous(self):
+        object_path = os.path.join(self.session_dir, "object", "frame_000000.json")
+        with open(object_path, encoding="utf-8") as f:
+            data = json.load(f)
+        data["objects_2d"][0]["detections"].append(_object_detection(track_id=9, label=2, confidence=0.7))
+        _dump(object_path, data)
+        session = MCRecSession(self.session_dir)
+
+        self.project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)  # raw label 0, first in file
+        self.project.apply_status("obj:0:0:9:1", STATUS_CONFIRMED)  # raw label 2, second in file
+        out_dir = self._out("out_classes")
+        result = export_yolo_dataset(session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
+
+        self.assertEqual(result.label_map, {0: 0, 2: 1})
+        self.assertEqual(result.class_names, ["class_0", "class_2"])
+        with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
+            lines = [line.split() for line in f.read().strip().splitlines()]
+        self.assertEqual([line[0] for line in lines], ["0", "1"])
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertIn("nc: 2", yaml_text)
+        self.assertIn("0: class_0", yaml_text)
+        self.assertIn("1: class_2", yaml_text)
+
+    def test_pose_export_custom_schema_and_extra_joint(self):
+        custom = parse_schema(
+            {
+                "id": "coco17_plus2",
+                "name": "COCO-17 + 2",
+                "keypoints": [{"name": f"j{i}"} for i in range(19)],
+                "edges": [[0, 1], [17, 18]],
+            }
+        )
+        obs_id = "sk:0:0:7:0"
+        raw_bbox = [10.0, 8.0, 40.0, 40.0]
+        raw_kps = [[15.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+        edited = pad_keypoints(raw_kps, 19)
+        edited[17] = [32.0, 24.0, 1.0]
+        self.project.apply_geometry(obs_id, raw_bbox, pad_keypoints(raw_kps, 19), raw_bbox, edited)
+        self.project.apply_status(obs_id, STATUS_CONFIRMED)
+
+        out_dir = self._out("out_custom_pose")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "pose", schema=custom, val_ratio=0.0)
+        self.assertEqual(result.kpt_shape, [19, 3])
+        self.assertEqual((result.train_images, result.val_images), (1, 0))
+        with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
+            tokens = f.read().strip().split()
+        self.assertEqual(len(tokens), 5 + 19 * 3)
+        self.assertEqual(tokens[5 + 17 * 3: 5 + 18 * 3], ["0.500000", "0.500000", "2"])
+        self.assertEqual(tokens[5 + 18 * 3: 5 + 19 * 3], ["0.000000", "0.000000", "0"])
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertIn("kpt_shape: [19, 3]", yaml_text)
+        self.assertNotIn("flip_idx", yaml_text)
+
+    def test_only_confirmed_targets_are_exported(self):
+        # Nothing confirmed yet -> error and no output directory created.
+        pending_out = self._out("out_pending")
+        with self.assertRaises(ExportError):
+            export_yolo_dataset(self.session, self.project, pending_out, "pose", schema=self.coco17)
+        self.assertFalse(os.path.exists(pending_out))
+
+        self.project.apply_status("obj:0:0:3:0", STATUS_REJECTED)
+        self.project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
+        self.project.apply_status("sk:1:0:15:0", STATUS_REJECTED)
+        out_dir = self._out("out_confirmed_only")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "pose", schema=self.coco17, val_ratio=0.2)
+        self.assertEqual((result.train_images, result.val_images), (1, 0))
+        self.assertEqual(result.instances, 1)
+        # Detection export has no confirmed objects.
+        with self.assertRaises(ExportError):
+            export_yolo_dataset(self.session, self.project, self._out("out_no_objects"), "detect", schema=self.coco17)
+
+    def test_overwrite_protection_and_known_file_cleanup(self):
+        self.project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+        out_dir = self._out("out_overwrite")
+        export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17)
+
+        with open(os.path.join(out_dir, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("keep me")
+        with self.assertRaises(ExportError):
+            export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, overwrite=True)
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "notes.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(out_dir, "images", "train", "frame_000000_cam0.png")))
+        with self.assertRaises(ExportError):
+            export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, overwrite=False)
+
+        os.remove(os.path.join(out_dir, "notes.txt"))
+        stale = os.path.join(out_dir, "images", "train", "stale.png")
+        with open(stale, "wb") as f:
+            f.write(b"stale")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, overwrite=True)
+        self.assertEqual(result.train_images, 1)
+        self.assertFalse(os.path.exists(stale))
+
+    def test_detect_export_includes_confirmed_extras_with_class_names(self):
+        self.project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+        extra_id = self.project.add_extra(
+            KIND_OBJECT, 0, 0, [10.0, 10.0, 30.0, 30.0],
+            label=2, label_name="bag", score=None, source="locateanything",
+        )
+        self.project.apply_status(extra_id, STATUS_CONFIRMED)
+        self.project.add_extra(
+            KIND_OBJECT, 0, 0, [40.0, 40.0, 50.0, 48.0],
+            label=1, label_name="box", score=None, source="locateanything",
+        )
+        out_dir = self._out("out_extra")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
+        self.assertEqual(result.label_map, {0: 0, 2: 1})
+        self.assertEqual(result.class_names, ["class_0", "bag"])
+        self.assertEqual(result.instances, 2)
+        with open(os.path.join(out_dir, "labels", "train", "frame_000000_cam0.txt"), encoding="utf-8") as f:
+            lines = [line.split() for line in f.read().strip().splitlines()]
+        self.assertEqual([line[0] for line in lines], ["0", "1"])
+        with open(result.yaml_path, encoding="utf-8") as f:
+            yaml_text = f.read()
+        self.assertIn("0: class_0", yaml_text)
+        self.assertIn("1: bag", yaml_text)
+        self.assertNotIn("box", yaml_text)
+
+    def test_missing_image_is_counted(self):
+        self.project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
+        self.project.apply_status("sk:1:0:15:0", STATUS_CONFIRMED)
+        os.remove(os.path.join(self.session_dir, "cam_0", "000000.png"))
+        session = MCRecSession(self.session_dir)
+        result = export_yolo_dataset(session, self.project, self._out("out_missing_img"), "pose", schema=self.coco17, val_ratio=0.2)
+        self.assertEqual(result.missing_images, 1)
+        self.assertEqual(result.instances, 1)
+        # Only frame 1 remains exportable, so it cannot form a temporal val split.
+        self.assertEqual((result.train_images, result.val_images), (1, 0))
+
+
+def _qt_available() -> bool:
+    try:
+        import PySide6  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_qt_available(), "PySide6 not installed in this interpreter")
+class ReviewWindowSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_model_settings_dialog_fields(self):
+        from labelpaw.mcrec.model_dialog import ModelSettingsDialog
+
+        settings = ModelSettings(
+            sapiens2_checkpoint="C:/models/sapiens.safetensors",
+            sapiens2_python="C:/envs/sapiens2/python.exe",
+            locateanything_model_dir="C:/models/LocateAnything3B",
+            locateanything_python="C:/envs/la/python.exe",
+            device="cuda:1",
+            config_path="C:/runs/mcrec_models.json",
+        )
+        dialog = ModelSettingsDialog(settings)
+        try:
+            self.assertEqual(dialog.edit_sapiens_model.text(), settings.sapiens2_checkpoint)
+            self.assertEqual(dialog.edit_sapiens_python.text(), settings.sapiens2_python)
+            self.assertEqual(dialog.edit_locate_dir.text(), settings.locateanything_model_dir)
+            self.assertEqual(dialog.edit_locate_python.text(), settings.locateanything_python)
+            self.assertEqual(dialog.edit_device.text(), "cuda:1")
+            dialog.edit_device.setText("cpu")
+            result = dialog.settings()
+            self.assertEqual(result.device, "cpu")
+            self.assertEqual(result.sapiens2_checkpoint, settings.sapiens2_checkpoint)
+            self.assertEqual(result.config_path, settings.config_path)
+        finally:
+            dialog.deleteLater()
+
+    def test_model_service_echo_worker_and_provider_switch(self):
+        from PySide6.QtCore import QProcessEnvironment
+
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.providers.process_client import ModelService
+
+        def wait_until(predicate, timeout=12.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                self.app.processEvents()
+                if predicate():
+                    return True
+                time.sleep(0.01)
+            self.app.processEvents()
+            return predicate()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_worker = os.path.join(tmp, "fake_worker.py")
+            with open(fake_worker, "w", encoding="utf-8") as f:
+                f.write(
+                    "import json, sys\n"
+                    "out = sys.stdout; sys.stdout = sys.stderr\n"
+                    "def emit(obj):\n"
+                    "    out.write(json.dumps(obj) + '\\n'); out.flush()\n"
+                    "emit({'event': 'ready', 'info': {'load_seconds': 0.01}})\n"
+                    "for line in sys.stdin:\n"
+                    "    req = json.loads(line)\n"
+                    "    if req.get('cmd') == 'shutdown': break\n"
+                    "    emit({'id': req.get('id'), 'ok': True, 'result': {'echo': req.get('value'), 'provider': sys.argv[1]}})\n"
+                )
+
+            def launcher(provider):
+                env = QProcessEnvironment.systemEnvironment()
+                return sys.executable, ["-u", fake_worker, provider], env
+
+            service = ModelService(lambda: ModelSettings(), launcher=launcher)
+            results, errors = [], []
+            try:
+                service.request("sapiens2", {"value": 5}, lambda r: results.append(r), errors.append)
+                self.assertTrue(wait_until(lambda: len(results) + len(errors) >= 1), f"errors={errors}")
+                self.assertEqual(errors, [])
+                self.assertEqual(results[0], {"echo": 5, "provider": "sapiens2"})
+
+                # Switching providers must stop the old worker and still complete the new request.
+                service.request("locateanything", {"value": 7}, lambda r: results.append(r), errors.append)
+                self.assertTrue(wait_until(lambda: len(results) + len(errors) >= 2), f"errors={errors}")
+                self.assertEqual(errors, [])
+                self.assertEqual(results[1], {"echo": 7, "provider": "locateanything"})
+                self.assertEqual(service.active_provider(), "locateanything")
+            finally:
+                service.stop(silent=True)
+            self.assertIsNone(service.active_provider())
+
+    def test_ai_prelabel_flows_with_fake_service(self):
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        class FakeService:
+            def __init__(self):
+                self.calls = []
+                self.sapiens_points = None
+                self.locate_boxes = []
+                self.stopped = False
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.calls.append((provider, payload))
+                if provider == "sapiens2":
+                    points = self.sapiens_points or [[20.0 + i, 10.0 + i * 0.5, 0.9] for i in range(17)]
+                    on_ok(
+                        {
+                            "instances": [
+                                {"id": inst["id"], "bbox": inst["bbox"], "keypoints": points}
+                                for inst in payload["instances"]
+                            ]
+                        }
+                    )
+                else:
+                    on_ok({"boxes": self.locate_boxes, "raw_response": ""})
+
+            def stop(self, silent=False):
+                self.stopped = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                window.model_service.stop(silent=True)
+                fake = FakeService()
+                window.model_service = fake
+                sk_id = "sk:0:0:7:0"
+
+                # Sapiens2 flow: pending skeleton receives source keypoints.
+                window._run_sapiens2_current()
+                self.assertEqual(fake.calls[-1][0], "sapiens2")
+                self.assertEqual(len(fake.calls[-1][1]["instances"]), 1)
+                entry = window.project.get_entry(sk_id)
+                self.assertEqual(entry["status"], STATUS_PENDING)
+                self.assertEqual(entry["source"], "sapiens2")
+                self.assertEqual(entry["keypoints"][0], [20.0, 10.0, 0.9])
+                item = window._item_by_id(sk_id)
+                self.assertEqual(item.source, "sapiens2")
+                self.assertEqual(item.keypoints[0], [20.0, 10.0, 0.9])
+                self.assertAlmostEqual(item.score, 0.9, places=3)
+                self.assertFalse(window._ai_busy)
+
+                # Confirmed skeleton must not be overwritten by a late Sapiens2 result.
+                window._select_item(sk_id)
+                window._set_selected_status(STATUS_CONFIRMED, advance=False)
+                before = copy.deepcopy(window.project.get_entry(sk_id)["keypoints"])
+                raw_bbox = [10.0, 8.0, 40.0, 40.0]
+                raw_kps = [[15.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+                snapshot = {sk_id: {"bbox": raw_bbox, "raw_bbox": raw_bbox, "raw_keypoints": raw_kps, "is_extra": False}}
+                window._apply_sapiens2_result(
+                    snapshot,
+                    {"instances": [{"id": sk_id, "keypoints": [[30.0 + i, 20.0 + i, 0.9] for i in range(17)]}]},
+                    0,
+                    0,
+                )
+                self.assertEqual(window.project.get_entry(sk_id)["keypoints"], before)
+                self.assertFalse(window._ai_busy)
+
+                # Revert to the raw MCIS prelabel clears Sapiens2 geometry and status.
+                window._select_item(sk_id)
+                window._revert_selected()
+                self.assertIsNone(window.project.get_entry(sk_id))
+                reverted = window._item_by_id(sk_id)
+                self.assertEqual(reverted.status, STATUS_PENDING)
+                self.assertEqual(reverted.source, "mcrec")
+                self.assertEqual(reverted.keypoints[0], [15.0, 12.0, 0.8])
+
+                # LocateAnything flow: adds extra objects with class names, no confidence.
+                window.editQuery.setText("person</c>box")
+                fake.locate_boxes = [
+                    {"label": "box", "bbox": [5.0, 5.0, 22.0, 24.0]},
+                    {"label": "unknown", "bbox": [30.0, 30.0, 44.0, 44.0]},
+                ]
+                window._run_locateanything_current()
+                self.assertEqual(fake.calls[-1][0], "locateanything")
+                self.assertEqual(fake.calls[-1][1]["categories"], ["person", "box"])
+                extras = [it for it in window.items if it.is_extra]
+                self.assertEqual(len(extras), 2)
+                self.assertEqual({it.title for it in extras}, {"object box #1", "object unknown #2"})
+                self.assertTrue(all(it.source == "locateanything" and it.score is None and it.status == STATUS_PENDING for it in extras))
+                self.assertEqual({it.class_name: it.raw_label for it in extras}, {"box": 1, "unknown": 2})
+
+                # Confirm one extra, rerun with a new box: confirmed kept, old pending replaced.
+                box_extra = next(it for it in extras if it.class_name == "box")
+                window._select_item(box_extra.id)
+                window._set_selected_status(STATUS_CONFIRMED, advance=False)
+                fake.locate_boxes = [{"label": "box", "bbox": [6.0, 6.0, 24.0, 26.0]}]
+                window._run_locateanything_current()
+                extras = [it for it in window.items if it.is_extra]
+                self.assertEqual(len(extras), 2)
+                confirmed = [it for it in extras if it.status == STATUS_CONFIRMED]
+                pending = [it for it in extras if it.status == STATUS_PENDING]
+                self.assertEqual(len(confirmed), 1)
+                self.assertEqual(confirmed[0].id, box_extra.id)
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0].title, "object box #3")
+                self.assertEqual(pending[0].bbox, [6.0, 6.0, 24.0, 26.0])
+                self.assertFalse(window._ai_busy)
+
+                # Deleting a pending suggestion removes it from the overlay.
+                window._select_item(pending[0].id)
+                window._revert_selected()
+                remaining = [it for it in window.items if it.is_extra]
+                self.assertEqual([it.id for it in remaining], [box_extra.id])
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+            saved = OverlayProject(project_path)
+            self.assertEqual(len(saved.extras), 1)
+
+    def test_batch_dialog_and_window_batch_flow(self):
+        from unittest import mock as umock
+
+        from PySide6.QtWidgets import QDialog, QMessageBox
+
+        from labelpaw.mcrec.batch_dialog import BatchPrelabelDialog
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        dialog = BatchPrelabelDialog(5, 2, [0, 1], default_query="person</c>box")
+        try:
+            self.assertEqual((dialog.spin_start.value(), dialog.spin_end.value()), (2, 4))
+            opts = dialog.options()
+            self.assertEqual(opts["cameras"], [0, 1])
+            self.assertEqual(opts["frame_step"], 1)
+            self.assertTrue(opts["run_sapiens2"] and opts["run_locate"])
+            self.assertEqual(opts["categories"], ["person", "box"])
+
+            dialog.chk_locate.setChecked(False)
+            self.assertFalse(dialog.edit_query.isEnabled())
+            self.assertFalse(dialog.options()["run_locate"])
+            dialog.chk_locate.setChecked(True)
+            self.assertTrue(dialog.edit_query.isEnabled())
+            dialog.spin_end.setValue(3)
+            dialog.spin_step.setValue(2)
+            dialog.cam_checks[1].setChecked(False)
+            dialog.edit_query.setText("box，bag")
+            self.assertEqual(dialog.options()["cameras"], [0])
+            self.assertEqual(dialog.options()["frame_step"], 2)
+            self.assertEqual(dialog.options()["categories"], ["box", "bag"])
+            dialog._on_accept()
+            self.assertEqual(dialog.result(), QDialog.Accepted)
+            self.assertEqual((dialog.options()["start_frame"], dialog.options()["end_frame"]), (2, 3))
+        finally:
+            dialog.deleteLater()
+
+        class SyncService:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.calls.append((provider, payload))
+                if provider == "sapiens2":
+                    points = [[21.0 + i, 11.0 + i * 0.5, 0.9] for i in range(17)]
+                    on_ok(
+                        {
+                            "instances": [
+                                {"id": inst["id"], "bbox": inst["bbox"], "keypoints": points}
+                                for inst in payload["instances"]
+                            ]
+                        }
+                    )
+                else:
+                    on_ok({"boxes": [{"label": "box", "bbox": [4.0, 4.0, 18.0, 18.0]}], "raw_response": ""})
+
+            def stop(self, silent=False):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                window.model_service.stop(silent=True)
+                fake = SyncService()
+                window.model_service = fake
+                options = {
+                    "start_frame": 0,
+                    "end_frame": 1,
+                    "cameras": [0],
+                    "run_sapiens2": True,
+                    "run_locate": True,
+                    "categories": ["person", "box"],
+                }
+                with umock.patch.object(QMessageBox, "information", return_value=QMessageBox.Ok) as info_mock:
+                    self.assertTrue(window._start_batch(options))
+                    self.assertEqual(info_mock.call_count, 1)
+                    self.assertIn("批量预标注完成", info_mock.call_args[0][1])
+                self.app.processEvents()
+                self.assertIsNone(window._batch_job)
+                self.assertFalse(window._ai_busy)
+                # All Sapiens2 tasks are grouped before all LocateAnything tasks.
+                self.assertEqual([call[0] for call in fake.calls], ["sapiens2", "sapiens2", "locateanything", "locateanything"])
+                for obs_id in ("sk:0:0:7:0", "sk:1:0:15:0"):
+                    entry = window.project.get_entry(obs_id)
+                    self.assertEqual(entry["source"], "sapiens2")
+                    self.assertEqual(entry["status"], STATUS_PENDING)
+                    self.assertEqual(entry["keypoints"][0], [21.0, 11.0, 0.9])
+                self.assertEqual(len(window.project.extras), 2)
+                extras = [it for it in window.items if it.is_extra]
+                self.assertEqual(len(extras), 1)
+                self.assertEqual(extras[0].status, STATUS_PENDING)
+                self.assertIn("批量预标注完成", window.lblStatus.text())
+                self.assertTrue(window.btnExportDetect.isEnabled())
+                self.assertTrue(window.btnBatchPrelabel.isEnabled())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+            saved = OverlayProject(project_path)
+            self.assertEqual(len(saved.extras), 2)
+            self.assertEqual(saved.get_entry("sk:1:0:15:0")["source"], "sapiens2")
+
+    def test_window_batch_cancel_keeps_window_usable(self):
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        class DeferredService:
+            def __init__(self):
+                self.pending = []
+                self.stopped = False
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.pending.append((provider, payload, on_ok, on_err))
+
+            def stop(self, silent=False):
+                self.stopped = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                window.model_service.stop(silent=True)
+                fake = DeferredService()
+                window.model_service = fake
+                options = {
+                    "start_frame": 0,
+                    "end_frame": 0,
+                    "cameras": [0],
+                    "run_sapiens2": True,
+                    "run_locate": False,
+                    "categories": [],
+                }
+                self.assertTrue(window._start_batch(options))
+                self.assertIsNotNone(window._batch_job)
+                self.assertIsNotNone(window._batch_dialog)
+                self.assertTrue(window._ai_busy)
+                self.assertFalse(window.btnBatchPrelabel.isEnabled())
+                self.assertEqual(len(fake.pending), 1)
+
+                window._cancel_batch()
+                self.assertIsNone(window._batch_job)
+                self.assertIsNone(window._batch_dialog)
+                self.assertFalse(window._ai_busy)
+                self.assertTrue(fake.stopped)
+                self.assertTrue(window.btnBatchPrelabel.isEnabled())
+                self.assertIn("已取消", window.lblStatus.text())
+                # Late response after cancel must be ignored.
+                provider, payload, on_ok, on_err = fake.pending[0]
+                on_ok({"instances": [{"id": inst["id"], "keypoints": [[30.0 + i, 20.0 + i, 0.9] for i in range(17)]} for inst in payload["instances"]]})
+                self.assertIsNone(window.project.get_entry("sk:0:0:7:0"))
+                # Window can start another operation afterwards.
+                self.assertTrue(window._start_batch(options))
+                self.assertIsNotNone(window._batch_job)
+                window._cancel_batch()
+                self.assertIsNone(window._batch_job)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_batch_job_missing_image_and_cancel(self):
+        from labelpaw.mcrec.batch_job import BatchPrelabelJob
+
+        class SyncService:
+            def request(self, provider, payload, on_ok, on_err):
+                points = [[22.0 + i, 12.0 + i * 0.5, 0.8] for i in range(17)]
+                on_ok({"instances": [{"id": inst["id"], "keypoints": points} for inst in payload["instances"]]})
+
+            def stop(self, silent=False):
+                pass
+
+        class DeferredService:
+            def __init__(self):
+                self.pending = []
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.pending.append((provider, payload, on_ok, on_err))
+
+            def stop(self, silent=False):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            os.remove(os.path.join(session_dir, "cam_1", "000001.png"))
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+
+            finished, failed = [], []
+            job = BatchPrelabelJob(
+                session, project, SyncService(),
+                {"start_frame": 1, "end_frame": 1, "cameras": [0, 1], "run_sapiens2": True, "run_locate": False},
+            )
+            job.finished.connect(finished.append)
+            job.failed.connect(failed.append)
+            job.start()
+            self.assertEqual(failed, [])
+            self.assertEqual(len(finished), 1)
+            self.assertEqual(finished[0]["skipped_missing_image"], 1)
+            self.assertEqual(finished[0]["sapiens_applied"], 1)
+            self.assertEqual(finished[0]["completed"], 2)
+            self.assertEqual(project.get_entry("sk:1:0:15:0")["source"], "sapiens2")
+            self.assertIsNone(project.get_entry("sk:1:1:3:0"))
+
+            deferred = DeferredService()
+            project2 = OverlayProject(os.path.join(tmp, "overlay2.labelpaw.json"))
+            finished2 = []
+            job2 = BatchPrelabelJob(
+                session, project2, deferred,
+                {"start_frame": 0, "end_frame": 0, "cameras": [0], "run_sapiens2": True, "run_locate": False},
+            )
+            job2.finished.connect(finished2.append)
+            job2.start()
+            self.assertEqual(len(deferred.pending), 1)
+            self.assertEqual(deferred.pending[0][0], "sapiens2")
+            job2.cancel()
+            provider, payload, on_ok, on_err = deferred.pending[0]
+            on_ok({"instances": [{"id": inst["id"], "keypoints": [[30.0 + i, 20.0 + i, 0.9] for i in range(17)]} for inst in payload["instances"]]})
+            self.assertEqual(finished2, [])
+            self.assertIsNone(project2.get_entry("sk:0:0:7:0"))
+
+            # Frame stride: frames 0 and 2 only.
+            class LocateSync:
+                def __init__(self):
+                    self.images = []
+
+                def request(self, provider, payload, on_ok, on_err):
+                    self.images.append(os.path.basename(payload["image_path"]))
+                    on_ok({"boxes": [{"label": "box", "bbox": [5.0, 5.0, 20.0, 20.0]}]})
+
+            locate_service = LocateSync()
+            project3 = OverlayProject(os.path.join(tmp, "overlay3.labelpaw.json"))
+            finished3 = []
+            job3 = BatchPrelabelJob(
+                session, project3, locate_service,
+                {
+                    "start_frame": 0,
+                    "end_frame": 2,
+                    "frame_step": 2,
+                    "cameras": [0],
+                    "run_sapiens2": False,
+                    "run_locate": True,
+                    "categories": ["box"],
+                },
+            )
+            job3.finished.connect(finished3.append)
+            job3.start()
+            self.assertEqual(len(finished3), 1)
+            self.assertEqual(finished3[0]["frame_step"], 2)
+            self.assertEqual(finished3[0]["total_tasks"], 2)
+            self.assertEqual(finished3[0]["locate_added"], 2)
+            self.assertEqual(locate_service.images, ["000000.png", "000002.png"])
+            self.assertEqual(
+                sorted((entry["frame_index"], entry["label_name"]) for entry in project3.extras.values()),
+                [(0, "box"), (2, "box")],
+            )
+
+    def test_yolo_export_worker_thread(self):
+        from labelpaw.mcrec.window import _YoloExportWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            project = OverlayProject(project_path)
+            project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+            project.save()
+            out_dir = os.path.join(tmp, "export_detect")
+            results, errors = [], []
+            worker = _YoloExportWorker(session_dir, project_path, out_dir, "detect", None, overwrite=False)
+            worker.succeeded.connect(results.append)
+            worker.failed.connect(errors.append)
+            worker.start()
+            self.assertTrue(worker.wait(10000))
+            self.app.processEvents()
+            worker.deleteLater()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].task, "detect")
+            self.assertEqual((results[0].train_images, results[0].val_images), (1, 0))
+            self.assertTrue(os.path.isfile(os.path.join(out_dir, "data.yaml")))
+
+    def test_canvas_drag_keypoint_bbox_and_move(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            canvas = window.canvas
+
+            def drag(start_xy, end_xy):
+                start = canvas._to_view(*start_xy)
+                end = canvas._to_view(*end_xy)
+                press = QMouseEvent(QEvent.MouseButtonPress, start, canvas.mapToGlobal(start.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                move = QMouseEvent(QEvent.MouseMove, end, canvas.mapToGlobal(end.toPoint()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, end, canvas.mapToGlobal(end.toPoint()), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+                canvas.mousePressEvent(press)
+                canvas.mouseMoveEvent(move)
+                canvas.mouseReleaseEvent(release)
+                self.app.processEvents()
+
+            try:
+                sk_id = "sk:0:0:7:0"
+                obj_id = "obj:0:0:3:0"
+                window._select_item(sk_id)
+
+                # Drag keypoint 0 from (15, 12) to (22, 18).
+                drag((15.0, 12.0), (22.0, 18.0))
+                item = window._item_by_id(sk_id)
+                self.assertAlmostEqual(item.keypoints[0][0], 22.0, places=2)
+                self.assertAlmostEqual(item.keypoints[0][1], 18.0, places=2)
+                self.assertAlmostEqual(item.keypoints[0][2], 0.8, places=2)
+                self.assertEqual(item.bbox, [10.0, 8.0, 40.0, 40.0])
+                entry = window.project.get_entry(sk_id)
+                self.assertEqual(entry["keypoints"][0], [22.0, 18.0, 0.8])
+
+                # Drag bottom-right bbox corner from (40, 40) to (44, 42).
+                drag((40.0, 40.0), (44.0, 42.0))
+                item = window._item_by_id(sk_id)
+                self.assertEqual(item.bbox, [10.0, 8.0, 44.0, 42.0])
+                self.assertAlmostEqual(item.keypoints[0][0], 22.0, places=2)
+                self.assertEqual(window.project.get_entry(sk_id)["bbox"], [10.0, 8.0, 44.0, 42.0])
+
+                # Move the object by dragging inside its box: +4, +3.
+                window._select_item(obj_id)
+                drag((14.0, 17.0), (18.0, 20.0))
+                obj = window._item_by_id(obj_id)
+                self.assertEqual(obj.bbox, [10.0, 11.0, 26.0, 29.0])
+                self.assertEqual(window.project.get_entry(obj_id)["bbox"], [10.0, 11.0, 26.0, 29.0])
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_open_confirm_edit_place_joint_and_persist(self):
+        from PySide6.QtCore import QPointF
+
+        from labelpaw.mcrec import skeletons as skeletons_module
+        from labelpaw.mcrec import window as window_module
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                self.assertEqual(window.session.name, "MCRec_test")
+                self.assertEqual(window.cam_id, 0)
+                self.assertEqual(window.frame_index, 0)
+                self.assertEqual(len(window.items), 2)
+                self.assertEqual(window.schema.id, "coco17")
+                self.assertGreater(window.canvas._scale, 0)
+                self.assertTrue(window.btnExportDetect.isEnabled())
+                self.assertTrue(window.btnExportPose.isEnabled())
+
+                sk_id = "sk:0:0:7:0"
+                obj_id = "obj:0:0:3:0"
+                window._select_item(sk_id)
+                self.assertEqual(window.canvas.selected_id(), sk_id)
+                window._set_selected_status(STATUS_CONFIRMED, advance=False)
+                self.assertEqual(window.project.get_status(sk_id), STATUS_CONFIRMED)
+
+                # Edit bbox and one keypoint through the same handler the canvas uses.
+                item = window._item_by_id(sk_id)
+                edited_kps = [list(p) if p is not None else None for p in item.keypoints]
+                edited_kps[4] = [33.0, 15.0, 0.9]
+                new_bbox = [11.0, 9.0, 41.0, 41.0]
+                window._on_item_edited(sk_id, {"bbox": new_bbox, "keypoints": edited_kps})
+                reloaded = window._item_by_id(sk_id)
+                self.assertEqual(reloaded.bbox, new_bbox)
+                self.assertEqual(reloaded.keypoints[4], [33.0, 15.0, 0.9])
+                self.assertEqual(reloaded.status, STATUS_CONFIRMED)
+
+                # Add a 19-point user schema and place an extra joint on the selected skeleton.
+                user_dir = os.path.join(tmp, "user_skeletons")
+                os.makedirs(user_dir, exist_ok=True)
+                _dump(
+                    os.path.join(user_dir, "coco17_plus2.json"),
+                    {
+                        "id": "coco17_plus2",
+                        "name": "COCO-17 + 2",
+                        "keypoints": [{"name": f"j{i}"} for i in range(19)],
+                        "edges": [[0, 1], [17, 18]],
+                    },
+                )
+                original_skeletons_dir = skeletons_module.default_user_skeleton_dir
+                original_window_dir = window_module.default_user_skeleton_dir
+                skeletons_module.default_user_skeleton_dir = lambda: user_dir
+                window_module.default_user_skeleton_dir = lambda: user_dir
+                try:
+                    window.schemas = skeletons_module.load_schemas()
+                    self.assertIn("coco17_plus2", window.schemas)
+                    window._populate_schema_combo("coco17_plus2")
+                    window._on_schema_changed(window.comboSchema.currentIndex())
+                    self.assertEqual(window.schema.id, "coco17_plus2")
+                    window._select_item(sk_id)
+                    padded = window._item_by_id(sk_id)
+                    self.assertEqual(len(padded.keypoints), 19)
+                    self.assertIsNone(padded.keypoints[17])
+
+                    combo_index = window.comboJoint.findData(17)
+                    self.assertGreaterEqual(combo_index, 0)
+                    window.comboJoint.setCurrentIndex(combo_index)
+                    window._on_place_joint_clicked()
+                    self.assertEqual(window.canvas.placing_joint(), (sk_id, 17))
+                    window.canvas._place_joint(QPointF(25.0, 30.0))
+                    placed = window._item_by_id(sk_id)
+                    self.assertEqual(placed.keypoints[17], [25.0, 30.0, 1.0])
+                    self.assertIsNone(placed.keypoints[18])
+                    entry = window.project.get_entry(sk_id)
+                    self.assertEqual(len(entry["keypoints"]), 19)
+                    self.assertEqual(entry["keypoints"][17], [25.0, 30.0, 1.0])
+                finally:
+                    skeletons_module.default_user_skeleton_dir = original_skeletons_dir
+                    window_module.default_user_skeleton_dir = original_window_dir
+
+                # Reject object, then exercise confirm-all (skips dialog for test) and frame nav.
+                window._select_item(obj_id)
+                window._set_selected_status(STATUS_REJECTED, advance=False)
+                self.assertEqual(window.project.get_status(obj_id), STATUS_REJECTED)
+                window._step_frame(1)
+                self.assertEqual(window.frame_index, 1)
+                window._set_camera(1)
+                self.assertEqual(window.cam_id, 1)
+                self.assertEqual(len(window.items), 1)
+                window._confirm_all_in_camera(skip_dialog=True)
+                self.assertEqual(window.items[0].status, STATUS_CONFIRMED)
+                window._goto_frame(0)
+                self.assertEqual(window.frame_index, 0)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+            # Overlay persisted; raw recording directory contains no overlay files.
+            saved = OverlayProject(project_path)
+            self.assertEqual(saved.get_status("sk:0:0:7:0"), STATUS_CONFIRMED)
+            self.assertEqual(saved.get_status("obj:0:0:3:0"), STATUS_REJECTED)
+            self.assertEqual(saved.ui_state.get("schema_id"), "coco17_plus2")
+            self.assertFalse(any(name.endswith(".labelpaw.json") for name, _, _ in os.walk(session_dir)))
+
+
+if __name__ == "__main__":
+    unittest.main()

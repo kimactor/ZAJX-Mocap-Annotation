@@ -1309,6 +1309,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.formatWidget.format_changed.connect(self.set_current_format)
 
         self.btnDatasetTool.clicked.connect(self.open_dataset_tool)
+        self.btnMcrecReview.clicked.connect(self.open_mcrec_review)
 
         # self.actionFormatJSON.triggered.connect(lambda: self.set_current_format("json"))
         # self.actionFormatYOLO.triggered.connect(lambda: self.set_current_format("yolo"))
@@ -1937,6 +1938,17 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         except Exception as e:
             DialogOver(self, f"启动失败: {e}", "系统错误", "danger")
 
+    def open_mcrec_review(self):
+        try:
+            from labelpaw.mcrec.window import McrecReviewWindow
+            if not hasattr(self, 'mcrec_window') or self.mcrec_window is None:
+                self.mcrec_window = McrecReviewWindow()
+            self.mcrec_window.show()
+            self.mcrec_window.raise_()
+            self.mcrec_window.activateWindow()
+        except Exception as e:
+            DialogOver(self, f"启动失败: {e}", "系统错误", "danger")
+
     def trigger_sam_prompt(self):
         prompt = self.samPromptInput.text().strip()
         if not prompt:
@@ -2110,6 +2122,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             self.formatWidget.set_icon_only(True)
             self.btnDatasetTool.setText("")
+            self.btnMcrecReview.setText("")
             self.samIcon.hide() # 收缩时隐藏左侧图标
             # SAM 开关竖向显示
             self.samSwitch.setFixedSize(26, 50)
@@ -2134,6 +2147,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
             self.formatWidget.set_icon_only(False)
             self.btnDatasetTool.setText("一键训练平台")
+            self.btnMcrecReview.setText("MCRec 校对")
             self.samIcon.show() # 展开时显示左侧图标
             # SAM 开关横向显示
             self.samSwitch.setFixedSize(50, 26)
@@ -2197,6 +2211,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.actionRBox.setIcon(self.set_icon_color(QIcon("ui/icon/手机旋转1.svg"), self.current_icon_color))
             self.samIcon.setPixmap(self.set_icon_color(QIcon("ui/icon/魔法-copy.svg"), self.current_icon_color).pixmap(24, 24))
             self.btnDatasetTool.setIcon(self.set_icon_color(QIcon("ui/icon/wrench.svg"), self.current_icon_color))
+            self.btnMcrecReview.setIcon(self.set_icon_color(QIcon("ui/icon/关键点.svg"), self.current_icon_color))
             self.formatWidget.btn.setIcon(self.set_icon_color(QIcon("ui/icon/格式.svg"), self.current_icon_color))
         else:
             self.setStyleSheet(LIGHT_THEME)
@@ -2220,6 +2235,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             self.actionRBox.setIcon(self.set_icon_color(QIcon("ui/icon/手机旋转1.svg"), self.current_icon_color))
             self.samIcon.setPixmap(self.set_icon_color(QIcon("ui/icon/魔法-copy.svg"), self.current_icon_color).pixmap(24, 24))
             self.btnDatasetTool.setIcon(self.set_icon_color(QIcon("ui/icon/wrench.svg"), self.current_icon_color))
+            self.btnMcrecReview.setIcon(self.set_icon_color(QIcon("ui/icon/关键点.svg"), self.current_icon_color))
             self.formatWidget.btn.setIcon(self.set_icon_color(QIcon("ui/icon/格式.svg"), self.current_icon_color))
         self.classListWidget.set_theme(self.is_dark_theme)
         self.update_prompt_btn_icon()

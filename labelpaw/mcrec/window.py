@@ -1,0 +1,1500 @@
+# -*- coding: utf-8 -*-
+"""MCRec multi-camera review window.
+
+Workflow: open a read-only MCRec session, review existing skeleton/object
+prelabels frame by frame, make light corrections on the canvas, mark results
+confirmed or rejected. Corrections are saved to an overlay project file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import datetime
+from typing import Optional
+
+from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QProgressDialog,
+    QPushButton,
+    QSizePolicy,
+    QSpinBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .batch_dialog import BatchPrelabelDialog
+from .batch_job import BatchPrelabelJob
+from .canvas import FrameCanvas
+from .export_yolo import ExportResult, export_yolo_dataset
+from .model_dialog import ModelSettingsDialog
+from .prelabel import (
+    apply_locateanything_result,
+    apply_sapiens2_result,
+    categories_from_text,
+    prepare_sapiens2_request,
+)
+from .providers.model_config import load_model_settings, save_model_settings
+from .providers.process_client import ModelService
+from .project import (
+    KIND_OBJECT,
+    KIND_SKELETON,
+    STATUS_CONFIRMED,
+    STATUS_LABELS,
+    STATUS_PENDING,
+    STATUS_REJECTED,
+    OverlayProject,
+    ProjectFormatError,
+    ReviewItem,
+    frame_status_counts,
+    items_for_camera,
+    pad_keypoints,
+    session_info,
+)
+from .session import MCRecFormatError, MCRecSession, default_project_path
+from .skeletons import SkeletonSchema, default_user_skeleton_dir, load_schema_file, load_schemas
+
+_WINDOW_QSS = """
+QMainWindow, QWidget#mcrecRoot { background: #0b1220; color: #e2e8f0; }
+QLabel { color: #cbd5e1; }
+QLabel#mcrecTitle { color: #f8fafc; font-size: 14px; font-weight: 600; }
+QLabel#mcrecPanelTitle { color: #f1f5f9; font-weight: 600; }
+QPushButton {
+    background: #1e293b; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 6px; padding: 5px 10px;
+}
+QPushButton:hover { background: #273449; }
+QPushButton:pressed { background: #0f172a; }
+QPushButton:checked { background: #0e7490; border-color: #22d3ee; color: #ffffff; }
+QPushButton:disabled { color: #64748b; border-color: #1e293b; background: #111827; }
+QPushButton#mcrecPrimary { background: #15803d; border-color: #22c55e; color: #ffffff; font-weight: 600; }
+QPushButton#mcrecPrimary:hover { background: #16a34a; }
+QPushButton#mcrecDanger { background: #7f1d1d; border-color: #ef4444; color: #ffffff; }
+QPushButton#mcrecDanger:hover { background: #991b1b; }
+QPushButton#mcrecCamBtn { padding: 4px 8px; font-size: 11px; min-width: 68px; }
+QListWidget {
+    background: #111827; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 6px; outline: none; padding: 3px;
+}
+QListWidget::item { padding: 5px 4px; border-radius: 4px; }
+QListWidget::item:selected { background: #155e75; color: #ffffff; }
+QListWidget::item:hover { background: #1e293b; }
+QComboBox, QSpinBox {
+    background: #111827; color: #e2e8f0; border: 1px solid #334155;
+    border-radius: 6px; padding: 4px 6px;
+}
+QComboBox QAbstractItemView { background: #111827; color: #e2e8f0; selection-background-color: #155e75; }
+QCheckBox { color: #cbd5e1; spacing: 5px; }
+QStatusBar { background: #0b1220; color: #94a3b8; }
+QFrame#mcrecSeparator { background: #334155; max-width: 1px; min-width: 1px; }
+"""
+
+
+class _YoloExportWorker(QThread):
+    progress = Signal(int, int, str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        session_dir: str,
+        project_path: str,
+        out_dir: str,
+        task: str,
+        schema: Optional[SkeletonSchema],
+        overwrite: bool,
+        val_ratio: float = 0.2,
+        visible_threshold: float = 0.5,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.session_dir = session_dir
+        self.project_path = project_path
+        self.out_dir = out_dir
+        self.task = task
+        self.schema = schema
+        self.overwrite = overwrite
+        self.val_ratio = val_ratio
+        self.visible_threshold = visible_threshold
+
+    def run(self) -> None:
+        try:
+            session = MCRecSession(self.session_dir)
+            project = OverlayProject(self.project_path)
+            result = export_yolo_dataset(
+                session,
+                project,
+                self.out_dir,
+                self.task,
+                schema=self.schema,
+                val_ratio=self.val_ratio,
+                visible_threshold=self.visible_threshold,
+                overwrite=self.overwrite,
+                progress_cb=lambda done, total, msg: self.progress.emit(int(done), int(total), str(msg)),
+            )
+            self.succeeded.emit(result)
+        except Exception as exc:  # thread boundary: surface any failure in the UI
+            self.failed.emit(str(exc))
+
+
+class McrecReviewWindow(QMainWindow):
+    def __init__(self, session_dir: Optional[str] = None, project_path: Optional[str] = None, parent=None):
+        super().__init__(parent)
+        self.session: Optional[MCRecSession] = None
+        self.project: Optional[OverlayProject] = None
+        self.schemas: dict[str, SkeletonSchema] = {}
+        self.schema: Optional[SkeletonSchema] = None
+        self.frame_index = 0
+        self.cam_id: Optional[int] = None
+        self.items: list[ReviewItem] = []
+        self.selected_id: Optional[str] = None
+        self._cam_buttons: dict[int, QPushButton] = {}
+        self._syncing = False
+        self._last_dir = ""
+        self._last_saved_text = ""
+        self._export_worker: Optional[_YoloExportWorker] = None
+        self._export_dialog: Optional[QProgressDialog] = None
+        self._export_active = False
+        self._ai_busy = False
+        self._batch_job: Optional[BatchPrelabelJob] = None
+        self._batch_dialog: Optional[QProgressDialog] = None
+        self.model_settings = load_model_settings()
+        self.model_service = ModelService(lambda: self.model_settings, parent=self)
+
+        self.setWindowTitle("MCRec 多视角校对")
+        self.resize(1440, 900)
+        self._build_ui()
+        self._connect_signals()
+        self._shortcuts()
+        self.setStyleSheet(_WINDOW_QSS)
+        self.model_service.statusChanged.connect(self._on_model_status)
+
+        settings = QSettings("LabelPaw", "LabelPaw")
+        self._last_dir = str(settings.value("mcrec/last_dir", "") or "")
+        if session_dir:
+            self.open_session(session_dir, project_path)
+
+    # ---------- UI construction ----------
+    def _build_ui(self) -> None:
+        root = QWidget(objectName="mcrecRoot")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(10, 8, 10, 4)
+        outer.setSpacing(7)
+
+        # Row 1: session
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.btnOpen = QPushButton("打开 MCRec 会话")
+        self.btnOpen.setToolTip("选择包含 recording_meta.json 的 MCRec_* 录制目录（只读）")
+        self.lblSession = QLabel("未打开会话")
+        self.lblSession.setObjectName("mcrecTitle")
+        self.lblSession.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.btnModelSettings = QPushButton("模型设置")
+        self.btnModelSettings.setToolTip("配置 Sapiens2 / LocateAnything3B 的模型路径和外部 Python 环境")
+        self.btnExportDetect = QPushButton("导出 YOLO 检测")
+        self.btnExportDetect.setToolTip("把已确认的物体框导出为 YOLO 检测数据集（只含“已确认”，不含待确认/已弃用）")
+        self.btnExportPose = QPushButton("导出 YOLO 姿态")
+        self.btnExportPose.setToolTip("把已确认的骨架导出为 YOLO 姿态数据集（按当前骨架定义，只含“已确认”）")
+        self.btnExportDetect.setEnabled(False)
+        self.btnExportPose.setEnabled(False)
+        self.lblSave = QLabel("未保存")
+        self.lblSave.setToolTip("人工校对结果保存在独立项目文件中，不写回录制目录")
+        row1.addWidget(self.btnOpen)
+        row1.addWidget(self.lblSession, 1)
+        row1.addWidget(self.btnModelSettings)
+        row1.addWidget(self.btnExportDetect)
+        row1.addWidget(self.btnExportPose)
+        row1.addWidget(self.lblSave)
+        outer.addLayout(row1)
+
+        # Row 2: navigation + cameras + schema + layers
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        self.btnPrev = QPushButton("◀ 上一帧")
+        self.btnPrev.setToolTip("上一帧 (A)")
+        self.spinFrame = QSpinBox()
+        self.spinFrame.setRange(0, 0)
+        self.spinFrame.setFixedWidth(82)
+        self.lblFrameTotal = QLabel("/ 0")
+        self.btnNext = QPushButton("下一帧 ▶")
+        self.btnNext.setToolTip("下一帧 (D)")
+        row2.addWidget(self.btnPrev)
+        row2.addWidget(self.spinFrame)
+        row2.addWidget(self.lblFrameTotal)
+        row2.addWidget(self.btnNext)
+        row2.addWidget(self._separator())
+
+        self.camContainer = QWidget()
+        self.camLayout = QHBoxLayout(self.camContainer)
+        self.camLayout.setContentsMargins(0, 0, 0, 0)
+        self.camLayout.setSpacing(4)
+        row2.addWidget(self.camContainer)
+        row2.addStretch(1)
+
+        row2.addWidget(QLabel("骨架:"))
+        self.comboSchema = QComboBox()
+        self.comboSchema.setMinimumWidth(120)
+        self.comboSchema.setToolTip("选择用于显示和补点的骨架定义；自定义骨架放在 runs/skeletons 或点击“导入骨架”")
+        self.btnImportSchema = QPushButton("导入骨架")
+        self.btnImportSchema.setToolTip("导入自定义骨架 JSON 定义（关节名称、连线、颜色）")
+        row2.addWidget(self.comboSchema)
+        row2.addWidget(self.btnImportSchema)
+
+        self.chkSkeleton = QCheckBox("骨架")
+        self.chkSkeleton.setChecked(True)
+        self.chkObject = QCheckBox("物体")
+        self.chkObject.setChecked(True)
+        self.chkRejected = QCheckBox("已弃用")
+        row2.addWidget(self.chkSkeleton)
+        row2.addWidget(self.chkObject)
+        row2.addWidget(self.chkRejected)
+        outer.addLayout(row2)
+
+        # Row 3: AI pre-annotation
+        ai_row = QHBoxLayout()
+        ai_row.setSpacing(6)
+        lbl_ai = QLabel("AI 预标注:")
+        lbl_ai.setStyleSheet("color: #f8fafc; font-weight: 600;")
+        lbl_ai.setToolTip("对当前帧当前相机运行模型，结果只作为待确认预标注写入，不覆盖已确认/已弃用目标。")
+        self.btnSapiens = QPushButton("Sapiens2 重标本帧")
+        self.btnSapiens.setToolTip(
+            "用 Sapiens2 对当前帧当前相机中“待确认”的骨架重新提取 COCO-17 关键点；\n"
+            "bbox 来自当前预标注框，结果覆盖关键点但保持待确认，已确认/已弃用目标会跳过。"
+        )
+        self.btnLocate = QPushButton("LocateAnything 检测本帧")
+        self.btnLocate.setToolTip(
+            "用 LocateAnything3B 对当前帧当前相机按查询类别找物体，结果作为新的待确认物体框加入；\n"
+            "重复运行会替换本工具上次添加且尚未确认的同类建议，已确认建议保留。"
+        )
+        self.btnSapiens.setEnabled(False)
+        self.btnBatchPrelabel = QPushButton("批量预标注...")
+        self.btnBatchPrelabel.setToolTip(
+            "选择一个帧范围、相机和模型，后台依次运行 Sapiens2 / LocateAnything3B；\n"
+            "结果全部作为待确认预标注写入，可随时取消并保留已完成结果。"
+        )
+        self.btnBatchPrelabel.setEnabled(False)
+        self.btnSapiens.setEnabled(False)
+        self.btnLocate.setEnabled(False)
+        self.editQuery = QLineEdit()
+        self.editQuery.setPlaceholderText("person</c>box")
+        self.editQuery.setToolTip("LocateAnything3B 查询类别，多个类别用 </c> 分隔（建议英文），例如 person</c>box</c>bag")
+        self.editQuery.setMinimumWidth(190)
+        self.editQuery.setMaximumWidth(320)
+        self.editQuery.setText(str(QSettings("LabelPaw", "LabelPaw").value("mcrec/locate_query", "person</c>box") or "person</c>box"))
+        self.editQuery.setEnabled(False)
+        ai_row.addWidget(lbl_ai)
+        ai_row.addWidget(self.btnSapiens)
+        ai_row.addWidget(self.btnLocate)
+        ai_row.addWidget(self.btnBatchPrelabel)
+        ai_row.addWidget(QLabel("查询:"))
+        ai_row.addWidget(self.editQuery)
+        lbl_ai_note = QLabel("仅当前相机本帧，结果需人工确认后才进入导出")
+        lbl_ai_note.setStyleSheet("color: #64748b; font-size: 11px;")
+        ai_row.addWidget(lbl_ai_note)
+        ai_row.addStretch(1)
+        outer.addLayout(ai_row)
+
+        # Main area: canvas + side panel
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setHandleWidth(6)
+        splitter.setStyleSheet("QSplitter::handle { background: #1e293b; }")
+        self.canvas = FrameCanvas()
+        splitter.addWidget(self.canvas)
+
+        panel = QWidget()
+        panel.setMinimumWidth(340)
+        panel.setMaximumWidth(430)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(2, 0, 0, 0)
+        panel_layout.setSpacing(7)
+
+        self.lblFrameInfo = QLabel("打开 MCRec 会话后开始校对。")
+        self.lblFrameInfo.setWordWrap(True)
+        self.lblFrameInfo.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        panel_layout.addWidget(self.lblFrameInfo)
+
+        self.lblListTitle = QLabel("本相机预标注")
+        self.lblListTitle.setObjectName("mcrecPanelTitle")
+        panel_layout.addWidget(self.lblListTitle)
+
+        self.listItems = QListWidget()
+        self.listItems.setMinimumHeight(140)
+        self.listItems.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.listItems.setTextElideMode(Qt.ElideRight)
+        panel_layout.addWidget(self.listItems, 1)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(5)
+        self.btnConfirm = QPushButton("确认 (C)")
+        self.btnConfirm.setObjectName("mcrecPrimary")
+        self.btnReject = QPushButton("弃用 (X)")
+        self.btnReject.setObjectName("mcrecDanger")
+        self.btnReset = QPushButton("重置 (U)")
+        self.btnReset.setToolTip("把状态重置为“待确认”，保留当前几何修改")
+        self.btnRevert = QPushButton("恢复原始")
+        self.btnRevert.setToolTip("清除该目标的人工/AI 修改并恢复 MCRec 原始预标注")
+        action_row.addWidget(self.btnConfirm)
+        action_row.addWidget(self.btnReject)
+        action_row.addWidget(self.btnReset)
+        action_row.addWidget(self.btnRevert)
+        panel_layout.addLayout(action_row)
+
+        self.btnConfirmAll = QPushButton("确认本相机本帧全部未弃用目标")
+        self.btnConfirmAll.setToolTip("将当前帧当前相机下所有未弃用的骨架和物体标记为已确认（明确的人工确认动作）")
+        panel_layout.addWidget(self.btnConfirmAll)
+
+        self.lblDetail = QLabel("未选中目标。")
+        self.lblDetail.setWordWrap(True)
+        self.lblDetail.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        panel_layout.addWidget(self.lblDetail)
+
+        joint_row = QHBoxLayout()
+        joint_row.setSpacing(6)
+        self.lblJoint = QLabel("关节:")
+        joint_row.addWidget(self.lblJoint)
+        self.comboJoint = QComboBox()
+        self.comboJoint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.btnPlaceJoint = QPushButton("在图中放置")
+        self.btnPlaceJoint.setToolTip("选择关节后在图像上点击放置；用于补自定义骨架的新增关节或修正缺失点")
+        joint_row.addWidget(self.comboJoint, 1)
+        joint_row.addWidget(self.btnPlaceJoint)
+        panel_layout.addLayout(joint_row)
+
+        self.lblHint = QLabel("拖动关节 / 框角 / 框内修改 · A/D 切帧 · C 确认 · X 弃用 · Ctrl+S 保存")
+        self.lblHint.setToolTip(
+            "画布：拖动关节、拖动框角缩放、拖动框内移动对象。\n"
+            "快捷键：A/D 切帧，C 确认，X 弃用，U 重置为待确认，Esc 取消关节放置，Ctrl+S 保存。"
+        )
+        self.lblHint.setStyleSheet("color: #64748b; font-size: 11px;")
+        panel_layout.addWidget(self.lblHint)
+
+        splitter.addWidget(panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([1000, 390])
+        outer.addWidget(splitter, 1)
+
+        self.lblStatus = QLabel("就绪")
+        self.lblStatus.setStyleSheet("color: #64748b; font-size: 11px;")
+        outer.addWidget(self.lblStatus)
+
+    def _separator(self) -> QFrame:
+        line = QFrame()
+        line.setObjectName("mcrecSeparator")
+        line.setFrameShape(QFrame.VLine)
+        return line
+
+    def _connect_signals(self) -> None:
+        self.btnOpen.clicked.connect(self._choose_session)
+        self.btnModelSettings.clicked.connect(self._open_model_settings)
+        self.btnExportDetect.clicked.connect(lambda: self._export_yolo("detect"))
+        self.btnExportPose.clicked.connect(lambda: self._export_yolo("pose"))
+        self.btnSapiens.clicked.connect(self._run_sapiens2_current)
+        self.btnLocate.clicked.connect(self._run_locateanything_current)
+        self.btnBatchPrelabel.clicked.connect(self._open_batch_dialog)
+        self.editQuery.returnPressed.connect(self._run_locateanything_current)
+        self.btnPrev.clicked.connect(lambda: self._step_frame(-1))
+        self.btnNext.clicked.connect(lambda: self._step_frame(1))
+        self.spinFrame.valueChanged.connect(self._on_spin_changed)
+        self.comboSchema.currentIndexChanged.connect(self._on_schema_changed)
+        self.btnImportSchema.clicked.connect(self._import_schema)
+        self.chkSkeleton.toggled.connect(self._on_layers_changed)
+        self.chkObject.toggled.connect(self._on_layers_changed)
+        self.chkRejected.toggled.connect(self._on_layers_changed)
+        self.listItems.currentItemChanged.connect(self._on_list_selection_changed)
+        self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
+        self.canvas.itemEdited.connect(self._on_item_edited)
+        self.btnConfirm.clicked.connect(lambda: self._set_selected_status(STATUS_CONFIRMED))
+        self.btnReject.clicked.connect(lambda: self._set_selected_status(STATUS_REJECTED))
+        self.btnReset.clicked.connect(lambda: self._set_selected_status(STATUS_PENDING, advance=False))
+        self.btnRevert.clicked.connect(self._revert_selected)
+        self.btnConfirmAll.clicked.connect(self._confirm_all_in_camera)
+        self.btnPlaceJoint.clicked.connect(self._on_place_joint_clicked)
+
+    def _shortcuts(self) -> None:
+        def bind(key, callback):
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(callback)
+
+        bind("A", lambda: self._step_frame(-1))
+        bind("D", lambda: self._step_frame(1))
+        bind("C", lambda: self._set_selected_status(STATUS_CONFIRMED))
+        bind("X", lambda: self._set_selected_status(STATUS_REJECTED))
+        bind("U", lambda: self._set_selected_status(STATUS_PENDING, advance=False))
+        bind("Escape", self._cancel_placement)
+        bind("Ctrl+S", lambda: self._save_project(manual=True))
+
+    # ---------- session/project lifecycle ----------
+    def _choose_session(self) -> None:
+        start_dir = self._last_dir if self._last_dir and os.path.isdir(self._last_dir) else ""
+        folder = QFileDialog.getExistingDirectory(self, "选择 MCRec 会话目录", start_dir)
+        if not folder:
+            return
+        if self.open_session(folder):
+            self._last_dir = os.path.dirname(folder)
+            QSettings("LabelPaw", "LabelPaw").setValue("mcrec/last_dir", self._last_dir)
+
+    def open_session(self, session_dir: str, project_path: Optional[str] = None) -> bool:
+        if self._batch_job is not None and self._batch_job.is_active():
+            QMessageBox.information(self, "正在批量预标注", "请先取消或等待当前批量预标注完成。")
+            return False
+        if self._export_worker is not None and self._export_worker.isRunning():
+            QMessageBox.information(self, "正在导出", "请等待当前导出任务完成后再切换会话。")
+            return False
+        try:
+            session = MCRecSession(session_dir)
+        except (MCRecFormatError, OSError) as exc:
+            QMessageBox.warning(self, "无法打开会话", str(exc))
+            return False
+
+        overlay_path = project_path or default_project_path(session.root)
+        try:
+            project = OverlayProject(overlay_path, session_info(session))
+        except ProjectFormatError as exc:
+            QMessageBox.critical(self, "无法打开校对项目", f"{exc}\n\n{overlay_path}")
+            return False
+
+        self.session = session
+        self.project = project
+        self.schemas = load_schemas()
+        if not self.schemas:
+            QMessageBox.critical(self, "缺少骨架定义", "未找到可用骨架定义，请检查 labelpaw/config/skeletons。")
+            return False
+
+        ui_state = project.ui_state
+        active_schema_id = str(ui_state.get("schema_id") or "")
+        if active_schema_id not in self.schemas:
+            active_schema_id = "coco17" if "coco17" in self.schemas else next(iter(self.schemas))
+        self._syncing = True
+        self._populate_schema_combo(active_schema_id)
+        self._syncing = False
+        self.schema = self.schemas[active_schema_id]
+
+        self._rebuild_camera_buttons()
+        cam = ui_state.get("cam_id")
+        self.cam_id = int(cam) if isinstance(cam, int) and cam in session.cameras else session.cameras[0]
+        frame = ui_state.get("frame_index")
+        self.frame_index = int(frame) if isinstance(frame, int) and 0 <= frame < session.total_frames else 0
+        self.selected_id = None
+        self._last_saved_text = "已加载项目" if os.path.isfile(overlay_path) else "新建项目，尚未保存"
+
+        self.setWindowTitle(f"MCRec 多视角校对 — {session.name}")
+        self.lblSession.setText(f"{session.name}    {session.image_width}×{session.image_height} · {len(session.cameras)} 相机 · {session.total_frames} 帧")
+        self.lblSession.setToolTip(session.root)
+        self.lblSave.setText(self._last_saved_text)
+        self.lblSave.setToolTip(f"校对项目文件: {overlay_path}")
+        self.lblStatus.setText(f"项目文件: {overlay_path}")
+        self.canvas.set_schema(self.schema)
+        self._refresh_action_buttons()
+        self._reload_view(keep_selection=False)
+        return True
+
+    # ---------- schema/camera UI ----------
+    def _populate_schema_combo(self, active_id: str) -> None:
+        self.comboSchema.blockSignals(True)
+        self.comboSchema.clear()
+        for schema_id, schema in self.schemas.items():
+            self.comboSchema.addItem(f"{schema.name} ({schema.kpt_count}点)", schema_id)
+        index = self.comboSchema.findData(active_id)
+        if index >= 0:
+            self.comboSchema.setCurrentIndex(index)
+        self.comboSchema.blockSignals(False)
+
+    def _on_schema_changed(self, index: int) -> None:
+        if self._syncing or index < 0 or self.project is None:
+            return
+        schema_id = self.comboSchema.itemData(index)
+        if not schema_id or schema_id not in self.schemas:
+            return
+        self.schema = self.schemas[schema_id]
+        self.project.set_ui_state(schema_id=schema_id)
+        self.canvas.set_schema(self.schema)
+        self._cancel_placement()
+        self._reload_view(keep_selection=True)
+
+    def _import_schema(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "导入骨架定义", self._last_dir or "", "骨架定义 (*.json)")
+        if not path:
+            return
+        try:
+            schema = load_schema_file(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "骨架定义无效", str(exc))
+            return
+        user_dir = default_user_skeleton_dir()
+        os.makedirs(user_dir, exist_ok=True)
+        safe_id = "".join(ch if (ch.isalnum() or ch in "_.-") else "_" for ch in schema.id).strip(".")
+        if not safe_id:
+            safe_id = "custom_schema"
+        target = os.path.join(user_dir, f"{safe_id}.json")
+        if os.path.exists(target) and not os.path.isfile(target):
+            QMessageBox.warning(self, "无法导入", f"目标路径不是文件: {target}")
+            return
+        if os.path.exists(target):
+            reply = QMessageBox.question(
+                self,
+                "覆盖骨架定义",
+                f"用户骨架定义 {schema.id} 已存在，是否覆盖？",
+            )
+            if reply != QMessageBox.Yes:
+                return
+        try:
+            if os.path.abspath(path) != os.path.abspath(target):
+                shutil.copyfile(path, target)
+        except OSError as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        self.schemas = load_schemas()
+        if schema.id not in self.schemas:
+            QMessageBox.warning(self, "导入失败", "骨架定义保存后未能重新加载。")
+            return
+        self._populate_schema_combo(schema.id)
+        self._on_schema_changed(self.comboSchema.currentIndex())
+        self.lblStatus.setText(f"已导入骨架定义: {schema.name} ({schema.kpt_count} 点) -> {target}")
+
+    def _rebuild_camera_buttons(self) -> None:
+        while self.camLayout.count():
+            child = self.camLayout.takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._cam_buttons = {}
+        if self.session is None:
+            return
+        for cam_id in self.session.cameras:
+            button = QPushButton(f"cam {cam_id}")
+            button.setObjectName("mcrecCamBtn")
+            button.setCheckable(True)
+            button.setToolTip(f"切换到相机 {cam_id}")
+            button.clicked.connect(lambda checked=False, cid=cam_id: self._set_camera(cid))
+            self.camLayout.addWidget(button)
+            self._cam_buttons[cam_id] = button
+
+    def _set_camera(self, cam_id: int) -> None:
+        if self.session is None or cam_id not in self.session.cameras:
+            return
+        if cam_id == self.cam_id:
+            self._update_camera_buttons()
+            return
+        self.cam_id = cam_id
+        self.selected_id = None
+        self._cancel_placement()
+        if self.project is not None:
+            self.project.set_ui_state(cam_id=cam_id)
+        self._reload_view(keep_selection=False)
+
+    def _update_camera_buttons(self, frame=None) -> None:
+        if self.session is None:
+            return
+        for cam_id, button in self._cam_buttons.items():
+            if frame is not None:
+                persons = len(frame.poses_by_cam.get(cam_id, []))
+                objects = len(frame.objects_by_cam.get(cam_id, []))
+                button.setText(f"cam {cam_id}\n{persons}人 {objects}物")
+            button.setChecked(cam_id == self.cam_id)
+
+    # ---------- frame navigation ----------
+    def _step_frame(self, delta: int) -> None:
+        if self.session is None:
+            return
+        self._goto_frame(self.frame_index + delta)
+
+    def _goto_frame(self, frame_index: int) -> None:
+        if self.session is None:
+            return
+        target = max(0, min(self.session.total_frames - 1, int(frame_index)))
+        if target == self.frame_index:
+            self._sync_frame_controls()
+            return
+        self._cancel_placement()
+        self.frame_index = target
+        self.selected_id = None
+        if self.project is not None:
+            self.project.set_ui_state(frame_index=target)
+        self._reload_view(keep_selection=False)
+
+    def _on_spin_changed(self, value: int) -> None:
+        if self._syncing:
+            return
+        self._goto_frame(value)
+
+    def _sync_frame_controls(self) -> None:
+        if self.session is None:
+            return
+        self._syncing = True
+        self.spinFrame.setRange(0, max(0, self.session.total_frames - 1))
+        self.spinFrame.setValue(self.frame_index)
+        self.lblFrameTotal.setText(f"/ {max(0, self.session.total_frames - 1)}")
+        self.btnPrev.setEnabled(self.frame_index > 0)
+        self.btnNext.setEnabled(self.frame_index < self.session.total_frames - 1)
+        self._syncing = False
+
+    def _on_layers_changed(self, *_args) -> None:
+        if self._syncing:
+            return
+        show_rejected = self.chkRejected.isChecked()
+        self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), show_rejected)
+        if self.selected_id:
+            item = self._item_by_id(self.selected_id)
+            if item is None or not self._visible_in_ui(item):
+                self._select_item(None)
+        self._refresh_list()
+
+    # ---------- view refresh ----------
+    def _apply_schema_padding(self, items: list[ReviewItem]) -> None:
+        if self.schema is None:
+            return
+        for item in items:
+            if item.kind == KIND_SKELETON and item.keypoints is not None and len(item.keypoints) < self.schema.kpt_count:
+                item.keypoints = pad_keypoints(item.keypoints, self.schema.kpt_count)
+
+    def _reload_view(self, keep_selection: bool = True, select_id: Optional[str] = None) -> None:
+        if self.session is None or self.project is None or self.cam_id is None:
+            return
+        frame = self.session.load_frame(self.frame_index)
+        raw_items = items_for_camera(frame, self.cam_id, self.project)
+        self._apply_schema_padding(raw_items)
+        self.items = raw_items
+
+        if select_id is not None:
+            self.selected_id = select_id
+        if not keep_selection or self._item_by_id(self.selected_id) is None:
+            self.selected_id = None
+
+        self._sync_frame_controls()
+        self._update_camera_buttons(frame)
+
+        image_path = self.session.image_path(self.cam_id, self.frame_index)
+        image = QImage(image_path) if os.path.isfile(image_path) else None
+        self.canvas.set_schema(self.schema)
+        self.canvas.set_image(image)
+        self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), self.chkRejected.isChecked())
+        self.canvas.set_items(self.items)
+        self.canvas.set_selected(self.selected_id)
+        self._refresh_list()
+        self._update_detail()
+        self._update_frame_info(frame)
+
+    def _visible_in_ui(self, item: ReviewItem) -> bool:
+        if item.kind == KIND_SKELETON and not self.chkSkeleton.isChecked():
+            return False
+        if item.kind == KIND_OBJECT and not self.chkObject.isChecked():
+            return False
+        if item.status == STATUS_REJECTED and not self.chkRejected.isChecked():
+            return False
+        return True
+
+    def _sorted_visible_items(self) -> list[ReviewItem]:
+        order = {STATUS_PENDING: 0, STATUS_CONFIRMED: 1, STATUS_REJECTED: 2}
+        visible = [item for item in self.items if self._visible_in_ui(item)]
+        return sorted(visible, key=lambda it: (order.get(it.status, 3), 0 if it.kind == KIND_SKELETON else 1, it.id))
+
+    def _item_by_id(self, obs_id: Optional[str]) -> Optional[ReviewItem]:
+        if not obs_id:
+            return None
+        return next((item for item in self.items if item.id == obs_id), None)
+
+    @staticmethod
+    def _list_text(item: ReviewItem) -> str:
+        label = "骨架" if item.kind == KIND_SKELETON else "物体"
+        if item.score is None:
+            score_text = "VLM"
+        elif item.kind == KIND_SKELETON:
+            score_text = f"均值 {item.score:.2f}"
+        else:
+            score_text = f"{item.score:.2f}"
+        edited = "  *" if item.edited else ""
+        return f"{label}  {item.title}  ·  {score_text}  ·  {STATUS_LABELS.get(item.status, item.status)}{edited}"
+
+    @staticmethod
+    def _list_color(item: ReviewItem) -> QColor:
+        if item.status == STATUS_CONFIRMED:
+            return QColor("#4ade80")
+        if item.status == STATUS_REJECTED:
+            return QColor("#94a3b8")
+        return QColor("#7dd3fc") if item.kind == KIND_SKELETON else QColor("#fbbf24")
+
+    def _refresh_list(self) -> None:
+        self._syncing = True
+        self.listItems.blockSignals(True)
+        self.listItems.clear()
+        current_row = -1
+        visible = self._sorted_visible_items()
+        for row, item in enumerate(visible):
+            entry = QListWidgetItem(self._list_text(item))
+            entry.setData(Qt.UserRole, item.id)
+            entry.setForeground(self._list_color(item))
+            entry.setToolTip(f"ID: {item.id}")
+            self.listItems.addItem(entry)
+            if item.id == self.selected_id:
+                current_row = row
+        if current_row >= 0:
+            self.listItems.setCurrentRow(current_row)
+        else:
+            self.listItems.setCurrentRow(-1)
+        self.listItems.blockSignals(False)
+        self._syncing = False
+
+        counts = frame_status_counts(self.items)
+        self.lblListTitle.setText(
+            f"本相机预标注  ·  待确认 {counts[STATUS_PENDING]} / 已确认 {counts[STATUS_CONFIRMED]} / 已弃用 {counts[STATUS_REJECTED]}"
+        )
+
+    def _update_frame_info(self, frame) -> None:
+        if self.session is None:
+            return
+        counts = frame_status_counts(self.items)
+        sk_count = sum(1 for item in self.items if item.kind == KIND_SKELETON)
+        obj_count = sum(1 for item in self.items if item.kind == KIND_OBJECT)
+        skeleton_note = "" if frame.has_skeleton_file else "  [缺少骨架文件]"
+        object_note = ""
+        if not frame.has_object_file:
+            object_note = "  [该帧无物体文件]"
+        recon = frame.reconstruction_status or "-"
+        obj_status = frame.object_status or "-"
+        self.lblFrameInfo.setText(
+            f"帧 {self.frame_index} · cam {self.cam_id}{skeleton_note}{object_note}\n"
+            f"本相机：骨架 {sk_count} · 物体 {obj_count}  |  待确认 {counts[STATUS_PENDING]} · 已确认 {counts[STATUS_CONFIRMED]} · 已弃用 {counts[STATUS_REJECTED]}\n"
+            f"3D 结果：骨架 {len(frame.skeletons_3d)}（{recon}）· 物体 {len(frame.objects_3d)}（{obj_status}）"
+        )
+
+    def _sync_list_selection(self) -> None:
+        self._syncing = True
+        self.listItems.blockSignals(True)
+        row = -1
+        for i in range(self.listItems.count()):
+            entry = self.listItems.item(i)
+            if entry.data(Qt.UserRole) == self.selected_id:
+                row = i
+                break
+        self.listItems.setCurrentRow(row)
+        self.listItems.blockSignals(False)
+        self._syncing = False
+
+    def _select_item(self, obs_id: Optional[str]) -> None:
+        obs_id = obs_id or None
+        item = self._item_by_id(obs_id)
+        self.selected_id = item.id if item is not None else None
+        self.canvas.set_selected(self.selected_id)
+        self._sync_list_selection()
+        self._update_detail()
+
+    # ---------- selection / detail / joint controls ----------
+    def _on_list_selection_changed(self, current, previous) -> None:
+        if self._syncing:
+            return
+        obs_id = current.data(Qt.UserRole) if current is not None else None
+        if obs_id == self.selected_id:
+            self._update_detail()
+            return
+        self.selected_id = obs_id
+        self.canvas.set_selected(obs_id)
+        self._update_detail()
+
+    def _on_canvas_selection_changed(self, obs_id: str) -> None:
+        obs_id = obs_id or None
+        if obs_id == self.selected_id:
+            self._update_detail()
+            return
+        self.selected_id = obs_id
+        self._sync_list_selection()
+        self._update_detail()
+
+    def _update_detail(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None:
+            self.lblDetail.setText("未选中目标。点击画布或列表选择；拖动关节/框调整；C 确认，X 弃用。")
+            self._refresh_joint_controls(None)
+            self.btnConfirm.setEnabled(False)
+            self.btnReject.setEnabled(False)
+            self.btnReset.setEnabled(False)
+            self.btnRevert.setText("恢复原始")
+            self.btnRevert.setEnabled(False)
+            return
+
+        status = STATUS_LABELS.get(item.status, item.status)
+        source_labels = {
+            "mcrec": "MCIS 原始结果",
+            "sapiens2": "Sapiens2",
+            "locateanything": "LocateAnything3B",
+        }
+        source_text = source_labels.get(item.source, item.source or "-")
+        lines = [
+            f"已选：{item.title}（{item.id}）",
+            f"状态：{status}    修改：{'是' if item.edited else '否'}    来源：{source_text}",
+        ]
+        if item.kind == KIND_SKELETON:
+            total = max(len(item.keypoints or []), self.schema.kpt_count if self.schema else 0)
+            present = sum(1 for p in (item.keypoints or []) if p is not None)
+            lines.append(f"关节：已有 {present} / {total}" + (f"（骨架定义 {self.schema.name} {self.schema.kpt_count} 点）" if self.schema else ""))
+        else:
+            label_text = item.class_name if item.class_name not in (None, "") else item.raw_label
+            confidence_text = f"{item.score:.3f}" if item.score is not None else "模型未提供"
+            lines.append(f"标签：{label_text}    置信度：{confidence_text}")
+            if abs(item.angle_rad) > 1e-6 and not item.bbox_overridden:
+                lines.append(f"原始旋转框 angle_rad={item.angle_rad:.3f}；拖动修正后按轴对齐框保存")
+        self.lblDetail.setText("\n".join(lines))
+
+        self.btnConfirm.setEnabled(item.status != STATUS_CONFIRMED)
+        self.btnReject.setEnabled(item.status != STATUS_REJECTED)
+        self.btnReset.setEnabled(item.status != STATUS_PENDING or item.edited)
+        if item.is_extra:
+            self.btnRevert.setText("删除建议")
+            self.btnRevert.setToolTip("从校对项目中删除这条模型添加的预标注建议")
+            self.btnRevert.setEnabled(True)
+        else:
+            self.btnRevert.setText("恢复原始")
+            self.btnRevert.setToolTip("清除该目标的人工/AI 修改并恢复 MCRec 原始预标注")
+            has_overlay = self.project is not None and self.project.get_entry(item.id) is not None
+            self.btnRevert.setEnabled(bool(has_overlay))
+        self._refresh_joint_controls(item)
+
+    def _joint_slot_count(self, item: ReviewItem) -> int:
+        count = len(item.keypoints or [])
+        if self.schema:
+            count = max(count, self.schema.kpt_count)
+        return count
+
+    def _refresh_joint_controls(self, item: Optional[ReviewItem]) -> None:
+        self.comboJoint.blockSignals(True)
+        self.comboJoint.clear()
+        is_skeleton = item is not None and item.kind == KIND_SKELETON
+        self.lblJoint.setVisible(is_skeleton)
+        self.comboJoint.setVisible(is_skeleton)
+        self.btnPlaceJoint.setVisible(is_skeleton)
+        if not is_skeleton:
+            self.comboJoint.setEnabled(False)
+            self.btnPlaceJoint.setEnabled(False)
+            self.comboJoint.blockSignals(False)
+            return
+        first_missing = -1
+        total = self._joint_slot_count(item)
+        for index in range(total):
+            point = item.keypoints[index] if item.keypoints and index < len(item.keypoints) else None
+            name = self.schema.keypoint_name(index) if self.schema else f"关节 {index}"
+            suffix = "（缺失）" if point is None else ""
+            self.comboJoint.addItem(f"{index}: {name}{suffix}", index)
+            if point is None and first_missing < 0:
+                first_missing = index
+        if first_missing >= 0:
+            idx = self.comboJoint.findData(first_missing)
+            if idx >= 0:
+                self.comboJoint.setCurrentIndex(idx)
+        self.comboJoint.setEnabled(True)
+        self.btnPlaceJoint.setEnabled(True)
+        self.comboJoint.blockSignals(False)
+
+    def _on_place_joint_clicked(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None or item.kind != KIND_SKELETON:
+            return
+        if self.canvas.placing_joint() is not None:
+            self._cancel_placement()
+            return
+        index = self.comboJoint.currentData()
+        if index is None:
+            return
+        self.canvas.begin_place_joint(item.id, int(index))
+        name = self.schema.keypoint_name(int(index)) if self.schema else f"关节 {index}"
+        self.lblStatus.setText(f"放置关节 {int(index)}: {name} —— 在图像上点击目标位置，Esc 取消")
+
+    def _cancel_placement(self) -> None:
+        if self.canvas.placing_joint() is not None:
+            self.canvas.cancel_place_joint()
+            self.lblStatus.setText("已取消关节放置")
+
+    # ---------- edits and status ----------
+    def _on_item_edited(self, obs_id: str, payload: dict) -> None:
+        item = self._item_by_id(obs_id)
+        if item is None or self.project is None:
+            return
+        try:
+            bbox = payload.get("bbox")
+            keypoints = payload.get("keypoints") if item.kind == KIND_SKELETON else None
+            raw_keypoints = None
+            if item.kind == KIND_SKELETON:
+                raw_keypoints = pad_keypoints(item.raw_keypoints, len(keypoints or []))
+            self.project.apply_geometry(
+                obs_id,
+                item.raw_bbox,
+                raw_keypoints,
+                bbox,
+                keypoints,
+                raw_has_keypoints=item.kind == KIND_SKELETON,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            self.lblStatus.setText(f"保存修改失败: {exc}")
+            return
+        self._save_project()
+        self._reload_view(keep_selection=True, select_id=obs_id)
+        self.lblStatus.setText(f"已记录修改（{STATUS_LABELS[STATUS_PENDING]}）: {item.title}")
+
+    def _set_selected_status(self, status: str, advance: bool = True) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None or self.project is None:
+            return
+        if item.status == status and status != STATUS_PENDING:
+            return
+        obs_id = item.id
+        self.project.apply_status(obs_id, status)
+        self._save_project()
+        if status == STATUS_PENDING:
+            self._reload_view(keep_selection=True, select_id=obs_id)
+            self.lblStatus.setText(f"已重置为待确认: {item.title}")
+            return
+
+        # Move to the next pending item in this camera/frame after a review decision.
+        self._reload_view(keep_selection=True, select_id=obs_id)
+        next_id = None
+        if advance:
+            pending = [it.id for it in self._sorted_visible_items() if it.status == STATUS_PENDING]
+            next_id = pending[0] if pending else None
+        self._select_item(next_id if next_id is not None else obs_id)
+        label = STATUS_LABELS.get(status, status)
+        self.lblStatus.setText(f"已标记为{label}: {item.title}" + (f"；下一项: {self._item_by_id(next_id).title}" if next_id else "；本相机当前帧已无待确认项"))
+
+    def _confirm_all_in_camera(self, skip_dialog: bool = False) -> None:
+        if self.project is None:
+            return
+        targets = [item for item in self.items if item.status != STATUS_REJECTED]
+        if not targets:
+            self.lblStatus.setText("当前相机本帧没有可确认的目标")
+            return
+        if not skip_dialog:
+            reply = QMessageBox.question(
+                self,
+                "确认本相机本帧全部目标",
+                f"将当前帧 cam {self.cam_id} 下 {len(targets)} 个骨架/物体的全部预标注确认为真值（不改动几何）。是否继续？",
+            )
+            if reply != QMessageBox.Yes:
+                return
+        changed = 0
+        for item in targets:
+            if item.status != STATUS_CONFIRMED:
+                self.project.apply_status(item.id, STATUS_CONFIRMED)
+                changed += 1
+        self._save_project()
+        self._reload_view(keep_selection=True, select_id=self.selected_id)
+        self.lblStatus.setText(f"已确认本相机本帧 {changed} 个目标")
+
+    def _revert_selected(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None or self.project is None:
+            return
+        if item.is_extra:
+            if item.status == STATUS_CONFIRMED:
+                reply = QMessageBox.question(
+                    self,
+                    "删除已确认建议",
+                    f"“{item.title}”已标记为已确认，删除后无法恢复为真值。是否继续？",
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            self.project.remove_extra(item.id)
+            self._save_project()
+            self.selected_id = None
+            self.canvas.set_selected(None)
+            self._reload_view(keep_selection=False)
+            self._select_item(None)
+            self.lblStatus.setText(f"已删除预标注建议: {item.title}")
+            return
+        obs_id = item.id
+        self.project.reset_item(obs_id)
+        self._save_project()
+        self._reload_view(keep_selection=True, select_id=obs_id)
+        self.lblStatus.setText(f"已恢复 MCRec 原始预标注: {item.title}")
+
+    # ---------- action availability ----------
+    def _refresh_action_buttons(self) -> None:
+        has_session = self.session is not None and self.project is not None
+        export_running = self._export_active or (self._export_worker is not None and self._export_worker.isRunning())
+        can_export = bool(has_session and not export_running and not self._ai_busy)
+        can_ai = bool(has_session and not export_running and not self._ai_busy)
+        self.btnExportDetect.setEnabled(can_export)
+        self.btnExportPose.setEnabled(can_export)
+        self.btnSapiens.setEnabled(can_ai)
+        self.btnLocate.setEnabled(can_ai)
+        self.btnBatchPrelabel.setEnabled(can_ai)
+        self.editQuery.setEnabled(can_ai)
+        self.btnModelSettings.setEnabled(not self._ai_busy and not export_running)
+
+    def _set_ai_busy(self, busy: bool) -> None:
+        self._ai_busy = bool(busy)
+        self._refresh_action_buttons()
+
+    # ---------- YOLO export ----------
+    def _export_yolo(self, task: str) -> None:
+        if self.session is None or self.project is None:
+            return
+        if self._batch_job is not None and self._batch_job.is_active():
+            self.lblStatus.setText("批量预标注运行中，请完成或取消后再导出。")
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self.lblStatus.setText("当前已有导出任务在运行，请稍候。")
+            return
+        if not self._save_project():
+            QMessageBox.warning(self, "导出前保存失败", "无法保存当前校对项目，已取消导出。")
+            return
+
+        settings = QSettings("LabelPaw", "LabelPaw")
+        start_dir = str(settings.value("mcrec/export_dir", "") or "")
+        if not start_dir or not os.path.isdir(start_dir):
+            start_dir = os.path.dirname(self.session.root)
+        base_dir = QFileDialog.getExistingDirectory(self, "选择导出目标文件夹（将在其中创建数据集子目录）", start_dir)
+        if not base_dir:
+            return
+        task_tag = "yolo_pose" if task == "pose" else "yolo_detect"
+        target_dir = os.path.join(base_dir, f"{self.session.name}_{task_tag}")
+        overwrite = False
+        if os.path.isfile(target_dir):
+            QMessageBox.warning(self, "无法导出", f"目标路径是一个文件而不是文件夹:\n{target_dir}")
+            return
+        if os.path.isdir(target_dir) and os.listdir(target_dir):
+            task_name = "YOLO 姿态" if task == "pose" else "YOLO 检测"
+            reply = QMessageBox.question(
+                self,
+                "覆盖已有导出",
+                f"导出目录已存在:\n{target_dir}\n\n继续将清空该目录中本工具生成的 images/、labels/ 和 data*.yaml 后重新导出"
+                f"（不会删除其他文件；若存在其他文件将中止）。\n\n任务: {task_name}",
+            )
+            if reply != QMessageBox.Yes:
+                return
+            overwrite = True
+
+        settings.setValue("mcrec/export_dir", base_dir)
+        self._export_active = True
+        self._refresh_action_buttons()
+        dialog = QProgressDialog("准备导出 YOLO 数据集...", "", 0, 100, self)
+        dialog.setWindowTitle("导出 YOLO 数据集")
+        dialog.setCancelButton(None)
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setValue(0)
+        dialog.show()
+        self._export_dialog = dialog
+
+        worker = _YoloExportWorker(
+            session_dir=self.session.root,
+            project_path=self.project.path,
+            out_dir=target_dir,
+            task=task,
+            schema=self.schema,
+            overwrite=overwrite,
+            val_ratio=0.2,
+            visible_threshold=0.5,
+            parent=self,
+        )
+        worker.progress.connect(self._on_export_progress)
+        worker.succeeded.connect(self._on_export_succeeded)
+        worker.failed.connect(self._on_export_failed)
+        self._export_worker = worker
+        self.lblStatus.setText(f"正在导出 {('YOLO 姿态' if task == 'pose' else 'YOLO 检测')} 数据集: {target_dir}")
+        worker.start()
+
+    def _on_export_progress(self, done: int, total: int, message: str) -> None:
+        if self._export_dialog is None:
+            return
+        percent = int(max(0, min(100, round(done * 100.0 / max(1, total)))))
+        self._export_dialog.setValue(percent)
+        self._export_dialog.setLabelText(message)
+
+    def _finish_export_ui(self) -> None:
+        dialog = self._export_dialog
+        self._export_dialog = None
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+        worker = self._export_worker
+        self._export_worker = None
+        self._export_active = False
+        if worker is not None:
+            worker.deleteLater()
+        self._refresh_action_buttons()
+
+    def _on_export_succeeded(self, result: ExportResult) -> None:
+        self._finish_export_ui()
+        self.lblStatus.setText(f"已导出 YOLO 数据集: {result.out_dir}")
+        QMessageBox.information(self, "导出完成", self._format_export_result(result))
+
+    def _on_export_failed(self, message: str) -> None:
+        self._finish_export_ui()
+        self.lblStatus.setText(f"导出失败: {message}")
+        QMessageBox.warning(self, "导出失败", message)
+
+    @staticmethod
+    def _format_export_result(result: ExportResult) -> str:
+        task_name = "YOLO 姿态" if result.task == "pose" else "YOLO 检测"
+        lines = [
+            f"{task_name} 数据集导出完成",
+            "",
+            f"导出目录: {result.out_dir}",
+            f"配置文件: {result.yaml_path}",
+            f"训练图像: {result.train_images}    验证图像: {result.val_images}",
+            f"目标实例: {result.instances}    涉及帧数: {result.exported_frames}",
+            f"划分方式: 按帧号时间留出 {int(round(result.val_ratio * 100))}% 末尾帧作为验证集（验证帧 {result.val_frames} 个）",
+        ]
+        if result.kpt_shape:
+            lines.append(f"关键点形状: {result.kpt_shape[0]} 点 × 3（kpt_shape）")
+        if result.class_names:
+            lines.append(f"类别: {', '.join(f'{i}:{name}' for i, name in enumerate(result.class_names))}")
+        if result.skipped_items or result.missing_images:
+            lines.append(f"跳过无效目标: {result.skipped_items}    缺少图像: {result.missing_images}")
+        lines.extend(
+            [
+                "",
+                "仅包含已确认真值（待确认/已弃用不导出）。",
+                "可在训练平台中选择该目录下的 data.yaml / data-pose.yaml 作为数据集配置。",
+            ]
+        )
+        return "\n".join(lines)
+
+    # ---------- AI pre-annotation ----------
+    def _on_model_status(self, text: str) -> None:
+        self.lblStatus.setText(text)
+
+    def _open_model_settings(self) -> None:
+        if self._ai_busy:
+            return
+        dialog = ModelSettingsDialog(self.model_settings, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        new_settings = dialog.settings()
+        try:
+            path = save_model_settings(new_settings)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存失败", f"无法保存模型设置: {exc}")
+            return
+        self.model_settings = new_settings
+        self.model_service.stop()
+        self.lblStatus.setText(f"模型设置已保存: {path}")
+
+    def _parse_locate_categories(self, raw: str) -> list[str]:
+        return categories_from_text(raw)
+
+    def _run_sapiens2_current(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        instances, snapshot = prepare_sapiens2_request(self.items)
+        if not instances:
+            QMessageBox.information(
+                self,
+                "Sapiens2 预标注",
+                "当前相机本帧没有“待确认”的骨架目标。已确认或已弃用的目标不会被覆盖。",
+            )
+            return
+        image_path = self.session.image_path(self.cam_id, self.frame_index)
+        if not os.path.isfile(image_path):
+            QMessageBox.warning(self, "Sapiens2 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        frame_index, cam_id = self.frame_index, self.cam_id
+        payload = {"image_path": image_path, "instances": instances}
+        self._set_ai_busy(True)
+        self.lblStatus.setText("正在请求 Sapiens2 重标当前帧当前相机的待确认骨架...")
+        try:
+            self.model_service.request(
+                "sapiens2",
+                payload,
+                lambda result: self._apply_sapiens2_result(snapshot, result, frame_index, cam_id),
+                lambda message: self._on_ai_failed("Sapiens2 预标注", message),
+            )
+        except Exception as exc:
+            self._set_ai_busy(False)
+            QMessageBox.warning(self, "无法启动 Sapiens2", str(exc))
+
+    def _apply_sapiens2_result(self, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
+        try:
+            applied, skipped = apply_sapiens2_result(self.project, snapshot, result)
+        except ValueError as exc:
+            self._on_ai_failed("Sapiens2 预标注", str(exc))
+            return
+        if applied:
+            self._save_project()
+        if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
+            self._reload_view(keep_selection=True)
+        self._set_ai_busy(False)
+        message = f"Sapiens2 已重标 {applied} 个待确认骨架，请人工校对后确认"
+        if skipped:
+            message += f"（跳过已确认/已弃用 {skipped} 个）"
+        self.lblStatus.setText(message)
+
+    def _run_locateanything_current(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        categories = self._parse_locate_categories(self.editQuery.text())
+        if not categories:
+            QMessageBox.information(self, "LocateAnything3B 预标注", "请输入至少一个查询类别，例如：person</c>box")
+            return
+        image_path = self.session.image_path(self.cam_id, self.frame_index)
+        if not os.path.isfile(image_path):
+            QMessageBox.warning(self, "LocateAnything3B 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        QSettings("LabelPaw", "LabelPaw").setValue("mcrec/locate_query", self.editQuery.text().strip())
+        frame_index, cam_id = self.frame_index, self.cam_id
+        payload = {"image_path": image_path, "categories": categories}
+        self._set_ai_busy(True)
+        self.lblStatus.setText("正在请求 LocateAnything3B 检测当前帧当前相机的物体...")
+        try:
+            self.model_service.request(
+                "locateanything",
+                payload,
+                lambda result: self._apply_locateanything_result(result, frame_index, cam_id, categories),
+                lambda message: self._on_ai_failed("LocateAnything3B 预标注", message),
+            )
+        except Exception as exc:
+            self._set_ai_busy(False)
+            QMessageBox.warning(self, "无法启动 LocateAnything3B", str(exc))
+
+    def _apply_locateanything_result(self, result, frame_index: int, cam_id: int, categories: list[str]) -> None:
+        try:
+            added, removed = apply_locateanything_result(self.project, result, frame_index, cam_id, categories)
+        except ValueError as exc:
+            self._on_ai_failed("LocateAnything3B 预标注", str(exc))
+            return
+        if added:
+            self._save_project()
+        if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
+            self._reload_view(keep_selection=True)
+        message = f"LocateAnything3B 已添加 {added} 个物体建议（待确认）"
+        if removed:
+            message += f"，替换旧待确认建议 {removed} 个"
+        self.lblStatus.setText(message)
+        self._set_ai_busy(False)
+
+    def _on_ai_failed(self, title: str, message: str) -> None:
+        self._set_ai_busy(False)
+        self.lblStatus.setText(f"{title}失败: {message}")
+        QMessageBox.warning(self, f"{title}失败", message)
+
+    # ---------- batch AI pre-annotation ----------
+    def _open_batch_dialog(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None:
+            return
+        dialog = BatchPrelabelDialog(
+            self.session.total_frames,
+            self.frame_index,
+            self.session.cameras,
+            default_query=self.editQuery.text(),
+            parent=self,
+        )
+        if dialog.exec() != QDialog.Accepted:
+            return
+        options = dialog.options()
+        if options.get("run_locate") and options.get("categories"):
+            query_text = "</c>".join(options["categories"])
+            self.editQuery.setText(query_text)
+            QSettings("LabelPaw", "LabelPaw").setValue("mcrec/locate_query", query_text)
+        self._start_batch(options)
+
+    def _start_batch(self, options: dict) -> bool:
+        if self._ai_busy or self.session is None or self.project is None:
+            return False
+        if self._batch_job is not None and self._batch_job.is_active():
+            self.lblStatus.setText("已有批量预标注任务在运行。")
+            return False
+        if not self._save_project():
+            QMessageBox.warning(self, "无法开始批量预标注", "保存当前校对项目失败。")
+            return False
+        try:
+            job = BatchPrelabelJob(self.session, self.project, self.model_service, options, parent=self)
+        except ValueError as exc:
+            QMessageBox.warning(self, "批量预标注", str(exc))
+            return False
+
+        dialog = QProgressDialog("准备批量预标注...", "取消", 0, max(1, job.total_tasks), self)
+        dialog.setWindowTitle("批量 AI 预标注")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setWindowFlags(dialog.windowFlags() & ~Qt.WindowCloseButtonHint)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.setValue(0)
+        dialog.show()
+        self._batch_job = job
+        self._batch_dialog = dialog
+        self._set_ai_busy(True)
+        job.progress.connect(self._on_batch_progress)
+        job.finished.connect(self._on_batch_finished)
+        job.failed.connect(self._on_batch_failed)
+        dialog.canceled.connect(self._cancel_batch)
+        self.lblStatus.setText(
+            f"批量预标注开始: 帧 {options['start_frame']}~{options['end_frame']}，"
+            f"相机 {','.join(str(c) for c in options['cameras'])}，共 {job.total_tasks} 个任务"
+        )
+        job.start()
+        return True
+
+    def _on_batch_progress(self, done: int, total: int, message: str) -> None:
+        dialog = self._batch_dialog
+        if dialog is None:
+            return
+        dialog.setMaximum(max(1, total))
+        dialog.setValue(max(0, min(total, done)))
+        dialog.setLabelText(message)
+
+    def _detach_batch_signals(self, job: BatchPrelabelJob, dialog: Optional[QProgressDialog]) -> None:
+        if dialog is not None:
+            try:
+                dialog.canceled.disconnect(self._cancel_batch)
+            except (RuntimeError, TypeError):
+                pass
+        for signal, slot in (
+            (job.progress, self._on_batch_progress),
+            (job.finished, self._on_batch_finished),
+            (job.failed, self._on_batch_failed),
+        ):
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _cleanup_batch_ui(self) -> None:
+        job = self._batch_job
+        dialog = self._batch_dialog
+        self._batch_job = None
+        self._batch_dialog = None
+        if job is not None:
+            self._detach_batch_signals(job, dialog)
+        if dialog is not None:
+            dialog.close()
+            dialog.deleteLater()
+        if job is not None:
+            job.deleteLater()
+        self._set_ai_busy(False)
+
+    def _on_batch_finished(self, summary: dict) -> None:
+        if self._batch_job is None:
+            return
+        self._cleanup_batch_ui()
+        if self.session is not None:
+            self._reload_view(keep_selection=True)
+        self.lblStatus.setText(
+            f"批量预标注完成: 更新骨架 {summary['sapiens_applied']} 个，添加物体 {summary['locate_added']} 个（均为待确认，已完成结果已保存）"
+        )
+        QMessageBox.information(self, "批量预标注完成", self._format_batch_summary(summary))
+
+    def _on_batch_failed(self, message: str) -> None:
+        job = self._batch_job
+        if job is None:
+            return
+        summary = job.summary()
+        self._cleanup_batch_ui()
+        self._save_project()
+        if self.session is not None:
+            self._reload_view(keep_selection=True)
+        self.lblStatus.setText(f"批量预标注失败: {message.splitlines()[0]}")
+        QMessageBox.warning(
+            self,
+            "批量预标注失败",
+            f"{message}\n\n已完成部分的结果已保存：\n{self._format_batch_summary(summary, title='批量预标注中断')}",
+        )
+
+    def _cancel_batch(self) -> None:
+        job = self._batch_job
+        if job is None:
+            return
+        summary = job.summary()
+        job.cancel()
+        self.model_service.stop(silent=True)
+        self._cleanup_batch_ui()
+        self._save_project()
+        if self.session is not None:
+            self._reload_view(keep_selection=True)
+        self.lblStatus.setText(
+            f"批量预标注已取消: 完成 {summary['completed']}/{summary['total_tasks']}，"
+            f"更新骨架 {summary['sapiens_applied']} 个，添加物体 {summary['locate_added']} 个；已完成结果已保存"
+        )
+
+    @staticmethod
+    def _format_batch_summary(summary: dict, title: str = "批量预标注完成") -> str:
+        step = max(1, int(summary.get("frame_step", 1)))
+        frame_count = (summary["end_frame"] - summary["start_frame"]) // step + 1
+        step_note = f"，每 {step} 帧取 1 帧" if step > 1 else ""
+        lines = [
+            title,
+            "",
+            f"帧范围: {summary['start_frame']} ~ {summary['end_frame']}（{frame_count} 帧{step_note}）",
+            f"相机: {', '.join(f'cam {c}' for c in summary['cameras'])}",
+            f"任务进度: {summary['completed']} / {summary['total_tasks']}，耗时 {summary['elapsed_seconds']} 秒",
+        ]
+        if summary.get("run_sapiens2"):
+            text = f"Sapiens2: 更新 {summary['sapiens_applied']} 个待确认骨架"
+            if summary.get("sapiens_skipped"):
+                text += f"，跳过已确认/已弃用 {summary['sapiens_skipped']} 个"
+            if summary.get("skipped_no_target"):
+                text += f"，无待确认骨架跳过 {summary['skipped_no_target']} 个相机帧"
+            lines.append(text)
+        if summary.get("run_locate"):
+            lines.append(
+                f"LocateAnything3B: 处理 {summary['locate_requests_ok']} 个相机帧，"
+                f"添加 {summary['locate_added']} 个物体建议，替换旧待确认建议 {summary['locate_removed']} 个"
+            )
+        if summary.get("skipped_missing_image"):
+            lines.append(f"缺少图像跳过: {summary['skipped_missing_image']} 个相机帧")
+        lines.extend(
+            [
+                "",
+                "所有 AI 结果均为待确认状态，不会覆盖已确认/已弃用目标；",
+                "请在校对工作台检查/微调后确认，只有已确认结果会进入 YOLO 导出。",
+            ]
+        )
+        return "\n".join(lines)
+
+    # ---------- persistence ----------
+    def _save_project(self, manual: bool = False) -> bool:
+        if self.project is None:
+            return False
+        try:
+            self.project.save()
+        except OSError as exc:
+            self.lblSave.setText("保存失败")
+            self.lblStatus.setText(f"保存失败: {exc}")
+            if manual:
+                QMessageBox.warning(self, "保存失败", str(exc))
+            return False
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._last_saved_text = f"已保存 {stamp}"
+        self.lblSave.setText(self._last_saved_text)
+        if manual:
+            self.lblStatus.setText(f"已保存项目: {self.project.path}")
+        return True
+
+    def closeEvent(self, event) -> None:
+        if self._batch_job is not None and self._batch_job.is_active():
+            QMessageBox.information(self, "正在批量预标注", "请先取消或等待当前批量预标注完成后再关闭窗口。")
+            event.ignore()
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            QMessageBox.information(self, "正在导出", "导出任务尚未完成，请等待导出结束后再关闭窗口。")
+            event.ignore()
+            return
+        if self.model_service is not None:
+            self.model_service.stop(silent=True)
+        if self.project is not None:
+            self.project.set_ui_state(
+                frame_index=self.frame_index,
+                cam_id=self.cam_id,
+                schema_id=self.schema.id if self.schema else "",
+            )
+            try:
+                self.project.save()
+            except OSError:
+                pass
+        super().closeEvent(event)
