@@ -1,31 +1,28 @@
 # TODO / 后续路线
 
-> 更新于 2026-12-16（Change #6 之后）。只记录尚未完成或暂缓事项；已完成改动与验证见 `DEVLOG.md`。
+> 更新于 2026-12-17（Change #7 之后）。只记录尚未完成或暂缓事项；已完成改动与验证见 `DEVLOG.md`。
 
 ## 已完成（当前基线）
 
-- MCRec 多视角帧校对、overlay 版本字段、自定义骨架、Sapiens2 / LocateAnything3B / YOLO 检测与姿态预标注（单帧 + 批量 + 帧步长）。
-- 批量断点续跑（按 模型+帧+相机 标记成功任务）、批量期间当前可见帧实时刷新、Sapiens2 单帧请求过期版本保护。
-- 人工新增物体框（画布拖拽）、修改物体类别；导出 YOLO 检测时按类别名称合并并安全引用 YAML 名称。
-- MCIS 3D `camera_links` → 界面显示全局人物 `全局#id`（只读）。
-- YOLO 检测/姿态训练闭环已真实跑通（`sapiens2` 环境 ultralytics 8.4.193，1 epoch 冒烟）；训练权重可在「模型设置」中填入路径后作为预标注来源。
-- DTW 后端：骨架序列导出函数（按相机 + 原始 `person_id` 聚合已确认骨架）、带缺失点掩码/归一化的 DTW 分类器、拒识阈值、LOO 校准、评估与 JSON 模型包（`labelpaw/mcrec/dtw.py`、`sequence_export.py`）。
+- MCRec 多视角帧校对、overlay 版本字段、自定义骨架、Sapiens2 / LocateAnything3B / YOLO 检测与姿态预标注（单帧 + 批量 + 帧步长 + 断点续跑 + 实时刷新）。
+- 人工新增物体框、修改类别；检测导出按类别名合并；全局人物 ID 只读显示。
+- YOLO 置信度阈值可在「模型设置」配置；导出验证集比例可配置（默认 0.2）。
+- 导出注册表 `runs/mcrec_exports.json`；TrainingPlatform 数据集导入对话框新增“最近 MCRec 导出”按钮（编译验证，未运行 UI）。
+- **DTW 平台（v1）**：主窗口“DTW 动作识别”对话框——动作片段管理（相机 + person_id + 帧范围 + 类别）、骨架序列 JSON 导出、DTW 模板构建、留一评估/混淆矩阵、拒识阈值校准、模型包保存。
 
 ## P1 优先（收尾闭环与交付）
 
-1. **TrainingPlatform 衔接**
-   - 导出成功时写 `runs/mcrec_exports.json` 注册表，并在 TrainingPlatform 数据集导入 / 训练创建页提供“选择最近的 MCRec 导出数据集 / 预填 YAML”。
-   - 训练完成后的权重回写 MCRec 模型设置（目前仍需手动在“模型设置”中选择 `best.pt`）。
+1. **TrainingPlatform 衔接（剩余部分）**
+   - 训练创建对话框选择最近 MCRec 导出时自动预填 YAML（当前需从数据集导入进入，或手工上传 YAML）。
+   - 训练完成后的权重自动回写 MCRec 模型设置（目前仍需手动在“模型设置”中选择 `best.pt`）。
 2. **主程序与 exe 打包验证**
-   - `label` 环境安装的 `monkeyqt 0.2.5` 缺少 TrainingPlatform 需要的 `MkMessageBox`，导致 `main.py` 无法导入、主窗口按钮未运行验证；需在真实运行环境换用兼容版本 MonkeyQt 后验证「MCRec 校对」按钮。
-   - PyInstaller 收集 `labelpaw/mcrec/providers/*.py`（作为数据文件）、`labelpaw/config/skeletons/*.json`、新增模块；打包后烟雾测试外部环境/模型路径配置、单帧预标注、批量、导出。
-3. **YOLO 预标注阈值/类别配置**（较小）
-   - YOLO worker 置信度阈值目前固定 0.25，可在模型设置或 AI 面板中暴露。
+   - `label` 环境安装的 `monkeyqt 0.2.5`（镜像最新）缺少 TrainingPlatform 需要的 `MkMessageBox`，`main.py` 无法导入，主窗口按钮未运行验证；需在真实运行环境换用作者仓库新版 MonkeyQt 后验证「MCRec 校对」按钮。
+   - PyInstaller 收集 `labelpaw/mcrec/providers/*.py`（作为数据文件）、`labelpaw/config/skeletons/*.json`、DTW 新模块；打包后烟雾测试外部环境/模型路径配置、单帧预标注、批量、导出。
 
 ## P2 第二阶段 / 规模化
 
-- **DTW 平台 UI 与动作标注**：动作区间标注（帧范围 + 相机 + 人物 + 动作类）、调用 `sequence_export` + `dtw` 的模板构建/评估/拒识/模型包导入导出界面、标注器内动作建议。当前只有后端模块与单测。
-- **多会话数据集管理与划分**：多会话合并导出、数据集版本、按会话/人物分组划分、可配置 train/val/test 比例（当前单会话固定末尾 20% 帧作 val）、导出注册表。
+- **DTW 推理接入标注器**：加载已保存的 DTW 模型包，对当前选中骨架轨迹窗口给出动作类别/距离/拒识建议（当前 DTW 只做训练/评估/模型包保存；推断预测接口已有 `DtwClassifier.load().predict()`）。
+- **多会话数据集管理**：多会话合并导出、数据集版本、按会话/人物分组划分（当前单会话导出，验证集比例可配置）。
 - **多相机同屏/对比视图**：相机缩略图条或同步多视图；原始 MCIS 与 Sapiens2 关键点并排/叠加对比（当前 Sapiens2 覆盖待确认骨架，只能“恢复原始”）。
 - **Sapiens2 308 点扩展与 3D 命名**：利用面部/手部点映射到自定义骨架（当前只取前 17 COCO）；3D 22 关节额外 5 点需要 MCIS 拓扑命名规范后才能标注显示（当前只读保留原始数据；2D 已显示全局人物 ID）。
 - **OBB 旋转框导出**：当前数据 `angle_rad=0`，检测按轴对齐框；如后续有旋转框训练需求再实现。

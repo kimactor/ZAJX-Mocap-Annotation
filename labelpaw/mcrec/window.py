@@ -43,6 +43,8 @@ from PySide6.QtWidgets import (
 from .batch_dialog import BatchPrelabelDialog
 from .batch_job import BatchPrelabelJob
 from .canvas import FrameCanvas
+from .dtw_dialog import DtwDialog
+from .export_registry import record_export
 from .export_yolo import ExportResult, export_yolo_dataset
 from .model_dialog import ModelSettingsDialog
 from .prelabel import (
@@ -226,8 +228,11 @@ class McrecReviewWindow(QMainWindow):
         self.btnExportDetect.setToolTip("把已确认的物体框导出为 YOLO 检测数据集（只含“已确认”，不含待确认/已弃用）")
         self.btnExportPose = QPushButton("导出 YOLO 姿态")
         self.btnExportPose.setToolTip("把已确认的骨架导出为 YOLO 姿态数据集（按当前骨架定义，只含“已确认”）")
+        self.btnDtw = QPushButton("DTW 动作识别")
+        self.btnDtw.setToolTip("标注动作片段、导出骨架序列、构建 DTW 模板并做留一评估和模型包保存")
         self.btnExportDetect.setEnabled(False)
         self.btnExportPose.setEnabled(False)
+        self.btnDtw.setEnabled(False)
         self.lblSave = QLabel("未保存")
         self.lblSave.setToolTip("人工校对结果保存在独立项目文件中，不写回录制目录")
         row1.addWidget(self.btnOpen)
@@ -235,6 +240,7 @@ class McrecReviewWindow(QMainWindow):
         row1.addWidget(self.btnModelSettings)
         row1.addWidget(self.btnExportDetect)
         row1.addWidget(self.btnExportPose)
+        row1.addWidget(self.btnDtw)
         row1.addWidget(self.lblSave)
         outer.addLayout(row1)
 
@@ -442,6 +448,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnModelSettings.clicked.connect(self._open_model_settings)
         self.btnExportDetect.clicked.connect(lambda: self._export_yolo("detect"))
         self.btnExportPose.clicked.connect(lambda: self._export_yolo("pose"))
+        self.btnDtw.clicked.connect(self._open_dtw_dialog)
         self.btnSapiens.clicked.connect(self._run_sapiens2_current)
         self.btnLocate.clicked.connect(self._run_locateanything_current)
         self.btnBatchPrelabel.clicked.connect(self._open_batch_dialog)
@@ -1142,6 +1149,7 @@ class McrecReviewWindow(QMainWindow):
         can_ai = bool(has_session and not export_running and not self._ai_busy)
         self.btnExportDetect.setEnabled(can_export)
         self.btnExportPose.setEnabled(can_export)
+        self.btnDtw.setEnabled(bool(has_session and not export_running and not self._ai_busy))
         self.btnSapiens.setEnabled(can_ai)
         self.btnLocate.setEnabled(can_ai)
         self.btnYolo.setEnabled(can_ai)
@@ -1171,6 +1179,22 @@ class McrecReviewWindow(QMainWindow):
             return
 
         settings = QSettings("LabelPaw", "LabelPaw")
+        try:
+            last_ratio = float(settings.value("mcrec/val_ratio", 0.2) or 0.2)
+        except (TypeError, ValueError):
+            last_ratio = 0.2
+        val_ratio, ok = QInputDialog.getDouble(
+            self,
+            "验证集比例",
+            "按帧号末尾留出的验证集比例（0 = 全部训练；单帧时无法形成验证集）:",
+            last_ratio,
+            0.0,
+            0.9,
+            2,
+        )
+        if not ok:
+            return
+        settings.setValue("mcrec/val_ratio", val_ratio)
         start_dir = str(settings.value("mcrec/export_dir", "") or "")
         if not start_dir or not os.path.isdir(start_dir):
             start_dir = os.path.dirname(self.session.root)
@@ -1216,7 +1240,7 @@ class McrecReviewWindow(QMainWindow):
             task=task,
             schema=self.schema,
             overwrite=overwrite,
-            val_ratio=0.2,
+            val_ratio=val_ratio,
             visible_threshold=0.5,
             parent=self,
         )
@@ -1249,7 +1273,16 @@ class McrecReviewWindow(QMainWindow):
 
     def _on_export_succeeded(self, result: ExportResult) -> None:
         self._finish_export_ui()
-        self.lblStatus.setText(f"已导出 YOLO 数据集: {result.out_dir}")
+        try:
+            record_export(
+                result,
+                self.session.name if self.session is not None else "",
+                self.schema.id if self.schema is not None else "",
+            )
+        except OSError as exc:
+            self.lblStatus.setText(f"已导出但写入导出注册表失败: {exc}")
+        else:
+            self.lblStatus.setText(f"已导出 YOLO 数据集并登记到训练平台: {result.out_dir}")
         QMessageBox.information(self, "导出完成", self._format_export_result(result))
 
     def _on_export_failed(self, message: str) -> None:
@@ -1449,6 +1482,27 @@ class McrecReviewWindow(QMainWindow):
         self._set_ai_busy(False)
         self.lblStatus.setText(f"{title}失败: {message}")
         QMessageBox.warning(self, f"{title}失败", message)
+
+    def _open_dtw_dialog(self) -> None:
+        if self.session is None or self.project is None or self._ai_busy:
+            return
+        if self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
+            return
+        self._save_project()
+        dialog = DtwDialog(
+            self.session,
+            self.project,
+            self.schema,
+            current_frame=self.frame_index,
+            selected_item=self._item_by_id(self.selected_id),
+            parent=self,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+            self._refresh_action_buttons()
+            self.lblStatus.setText(f"DTW 动作片段已更新: 当前 {len(self.project.actions)} 个片段")
 
     # ---------- batch AI pre-annotation ----------
     def _open_batch_dialog(self) -> None:

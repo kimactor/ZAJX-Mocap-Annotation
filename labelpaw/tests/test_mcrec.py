@@ -27,6 +27,7 @@ from labelpaw.mcrec.project import (
     pad_keypoints,
 )
 from labelpaw.mcrec.dtw import DtwClassifier, dtw_distance, prepare_sequence
+from labelpaw.mcrec.dtw_dataset import build_dtw_bundle, extract_clip_sequence, save_dtw_bundle
 from labelpaw.mcrec.export_yolo import ExportError, export_yolo_dataset
 from labelpaw.mcrec.sequence_export import export_skeleton_sequences
 from labelpaw.mcrec.prelabel import (
@@ -476,6 +477,116 @@ class SkeletonSequenceAndDtwTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 export_skeleton_sequences(session, project, cameras=[9])
 
+    def test_action_clips_build_dtw_bundle_and_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            for frame_index in (1, 2):
+                sk_path = os.path.join(session_dir, "skeleton", f"frame_{frame_index:06d}.json")
+                with open(sk_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                cam0 = next(g for g in data["poses_2d"] if g["cam_id"] == 0)
+                det = {"person_id": 7, "bbox": [10.0, 8.0, 40.0, 40.0], "keypoints": _coco_keypoints(17, 0.7)}
+                if frame_index == 1:
+                    cam0["detections"].append(det)
+                else:
+                    cam0["detections"] = [det]
+                _dump(sk_path, data)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            for obs_id in ("sk:0:0:7:0", "sk:1:0:7:1", "sk:2:0:7:0"):
+                project.apply_status(obs_id, STATUS_CONFIRMED)
+
+            with self.assertRaises(ValueError):
+                project.add_action("", 0, 7, 0, 2)
+            with self.assertRaises(ValueError):
+                project.add_action("wave", 0, 7, 2, 1)
+            clip = project.add_action("wave", 0, 7, 0, 2)
+            short_clip = project.add_action("wave", 0, 7, 0, 0)
+            self.assertEqual(len(project.actions), 2)
+            self.assertEqual(project.actions[0]["class_name"], "wave")
+            frames, kps, kpt_count = extract_clip_sequence(session, project, clip, 17)
+            self.assertEqual(frames, [0, 1, 2])
+            self.assertEqual(len(kps), 3)
+            self.assertEqual(kpt_count, 17)
+            self.assertEqual(kps[0][0], [15.0, 12.0, 0.8])
+
+            bundle = build_dtw_bundle(session, project, project.actions, kpt_count=17, band_ratio=0.2)
+            self.assertEqual(len(bundle["used"]), 1)
+            self.assertEqual(len(bundle["skipped"]), 1)
+            self.assertIn(short_clip["id"], bundle["skipped"][0]["clip_id"])
+            self.assertIsNone(bundle["loo"])  # only one usable clip
+            self.assertEqual(bundle["classifier"].classes, ["wave"])
+            prediction = bundle["classifier"].predict(kps)
+            self.assertEqual(prediction["label"], "wave")
+
+            bundle_path = os.path.join(tmp, "bundle", "wave.dtwpack.json")
+            save_dtw_bundle(bundle_path, bundle, meta={"session": session.name, "schema_id": "coco17"})
+            with open(bundle_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            self.assertEqual(raw["meta"]["kind"], "mcrec_dtw_bundle")
+            self.assertEqual(raw["meta"]["schema_id"], "coco17")
+            loaded = DtwClassifier.load(bundle_path)
+            self.assertEqual(loaded.predict(kps)["label"], "wave")
+
+            project.remove_action(short_clip["id"])
+            self.assertEqual([a["id"] for a in project.actions], [clip["id"]])
+            project.save()
+            reloaded = OverlayProject(project.path)
+            self.assertEqual(reloaded.actions[0]["class_name"], "wave")
+            self.assertTrue(reloaded.remove_action(clip["id"]))
+            self.assertEqual(reloaded.actions, [])
+
+    def test_dtw_dialog_add_train_and_delete_clips(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        from labelpaw.mcrec.dtw_dialog import DtwDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            for frame_index in (1, 2):
+                sk_path = os.path.join(session_dir, "skeleton", f"frame_{frame_index:06d}.json")
+                with open(sk_path, encoding="utf-8") as f:
+                    data = json.load(f)
+                cam0 = next(g for g in data["poses_2d"] if g["cam_id"] == 0)
+                det = {"person_id": 7, "bbox": [10.0, 8.0, 40.0, 40.0], "keypoints": _coco_keypoints(17, 0.7)}
+                if frame_index == 1:
+                    cam0["detections"].append(det)
+                else:
+                    cam0["detections"] = [det]
+                _dump(sk_path, data)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            for obs_id in ("sk:0:0:7:0", "sk:1:0:7:1", "sk:2:0:7:0"):
+                project.apply_status(obs_id, STATUS_CONFIRMED)
+            schemas = load_schemas()
+            selected = next(it for it in items_for_camera(session.load_frame(0), 0, project) if it.kind == KIND_SKELETON)
+            dialog = DtwDialog(session, project, schemas["coco17"], current_frame=0, selected_item=selected)
+            try:
+                self.assertEqual(dialog.edit_action_person.text(), "7")
+                self.assertEqual(dialog.combo_action_cam.currentData(), 0)
+                dialog.edit_action_class.setText("wave")
+                dialog.spin_action_start.setValue(0)
+                dialog.spin_action_end.setValue(2)
+                self.assertTrue(dialog._add_clip_from_fields())
+                self.assertEqual(len(project.actions), 1)
+                self.assertEqual(dialog.list_clips.count(), 1)
+                bundle = dialog._train_and_evaluate()
+                self.assertIsNotNone(bundle)
+                self.assertTrue(dialog.btn_save_bundle.isEnabled())
+                self.assertIn("使用片段: 1", dialog.txt_report.toPlainText())
+                self.assertIn("wave", dialog.txt_report.toPlainText())
+                dialog.list_clips.setCurrentRow(0)
+                dialog._delete_selected_clip()
+                self.assertEqual(project.actions, [])
+                self.assertEqual(dialog.list_clips.count(), 0)
+            finally:
+                dialog.deleteLater()
+                app.processEvents()
+
     @staticmethod
     def _synthetic_sequence(kind: str, frames: int, phase: float = 0.0) -> list:
         sequence = []
@@ -571,10 +682,11 @@ class ModelSettingsAndParsingTests(unittest.TestCase):
             self.assertTrue(defaults.sapiens2_checkpoint)
             self.assertTrue(defaults.locateanything_model_dir)
             self.assertEqual(defaults.device, "cuda:0")
-            _dump(path, {"sapiens2_checkpoint": "X:/custom/sapiens.safetensors", "device": "cpu"})
+            _dump(path, {"sapiens2_checkpoint": "X:/custom/sapiens.safetensors", "device": "cpu", "yolo_conf": 0.4})
             merged = load_model_settings(path)
             self.assertEqual(merged.sapiens2_checkpoint, "X:/custom/sapiens.safetensors")
             self.assertEqual(merged.device, "cpu")
+            self.assertAlmostEqual(merged.yolo_conf, 0.4)
             self.assertEqual(merged.locateanything_model_dir, defaults.locateanything_model_dir)
             merged.sapiens2_python = "X:/envs/sapiens2/python.exe"
             saved_path = save_model_settings(merged)
@@ -1115,6 +1227,28 @@ class YoloExportTests(unittest.TestCase):
         self.assertIn("0: box", yaml_text)
         self.assertIn('1: "red: box"', yaml_text)
 
+    def test_export_registry_records_recent_datasets(self):
+        from labelpaw.mcrec.export_registry import load_export_registry, recent_exports, record_export
+
+        self.project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+        out_dir = self._out("out_registry")
+        result = export_yolo_dataset(self.session, self.project, out_dir, "detect", schema=self.coco17, val_ratio=0.0)
+        register_path = os.path.join(self.root, "mcrec_exports.json")
+        returned = record_export(result, "MCRec_test", "coco17", path=register_path)
+        self.assertEqual(returned, register_path)
+        loaded = load_export_registry(register_path)
+        entry = loaded["exports"]["detect"]
+        self.assertEqual(entry["dataset_dir"], out_dir)
+        self.assertEqual(entry["yaml_path"], result.yaml_path)
+        self.assertEqual(entry["class_names"], ["class_0"])
+        self.assertEqual(entry["session"], "MCRec_test")
+        self.assertEqual(entry["schema_id"], "coco17")
+        recent = recent_exports(register_path)
+        self.assertEqual(len(recent), 1)
+        # Missing datasets are filtered out of recent exports.
+        os.remove(result.yaml_path)
+        self.assertEqual(recent_exports(register_path), [])
+
     def test_missing_image_is_counted(self):
         self.project.apply_status("sk:0:0:7:0", STATUS_CONFIRMED)
         self.project.apply_status("sk:1:0:15:0", STATUS_CONFIRMED)
@@ -1155,6 +1289,7 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             yolo_python="C:/envs/yolo/python.exe",
             yolo_detect_weights="C:/weights/det_best.pt",
             yolo_pose_weights="C:/weights/pose_best.pt",
+            yolo_conf=0.15,
             device="cuda:1",
             config_path="C:/runs/mcrec_models.json",
         )
@@ -1167,10 +1302,13 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             self.assertEqual(dialog.edit_yolo_python.text(), settings.yolo_python)
             self.assertEqual(dialog.edit_yolo_detect.text(), settings.yolo_detect_weights)
             self.assertEqual(dialog.edit_yolo_pose.text(), settings.yolo_pose_weights)
+            self.assertAlmostEqual(dialog.edit_yolo_conf.value(), 0.15)
             self.assertEqual(dialog.edit_device.text(), "cuda:1")
             dialog.edit_device.setText("cpu")
+            dialog.edit_yolo_conf.setValue(0.35)
             result = dialog.settings()
             self.assertEqual(result.device, "cpu")
+            self.assertAlmostEqual(result.yolo_conf, 0.35)
             self.assertEqual(result.sapiens2_checkpoint, settings.sapiens2_checkpoint)
             self.assertEqual(result.yolo_detect_weights, settings.yolo_detect_weights)
             self.assertEqual(result.yolo_pose_weights, settings.yolo_pose_weights)

@@ -20,6 +20,17 @@
 >
 > Older entries: see DEVLOG-archive/ (once archiving starts).
 
+## [2026-12-17 00:27] Change #7: DTW action clip UI, export registry for TrainingPlatform, YOLO threshold, configurable val split
+
+- **Purpose**: Continue TODO P1/P2 items: make DTW backend usable from the app, connect MCRec exports to TrainingPlatform dataset import, expose YOLO confidence threshold and export val ratio.
+- **Approach**: Added overlay `actions` (class/cam/person/frame range) with add/remove; `dtw_dataset.py` extracts confirmed raw skeleton tracks per clip (at least 2 frames), builds DtwClassifier + LOO evaluation + threshold, saves standalone JSON bundle with meta. Built `DtwDialog` with two tabs (action clips + sequence JSON export; DTW params + build/LOO report + save bundle) and a main-window "DTW 动作识别" button. Added `export_registry.py` writing `runs/mcrec_exports.json` on every successful export; TrainingPlatform dataset import gets a "最近 MCRec 导出" button reading that registry. Exposed `yolo_conf` in ModelSettings/dialog and passed `--conf` to yolo_worker. Export now asks for val ratio (default 0.2, saved in QSettings).
+- **Proposal**: Keep TrainingPlatform change minimal (dataset import only); training dialog prefill and weight write-back remain TODO. DTW inference inside the reviewer and loading external bundles remain TODO.
+- **Decision**: Implemented the items above. `DtwDialog` reports class distribution, calibrated threshold, singleton-class warning, LOO accuracy/confusion/per-clip distances, and skipped clip reasons.
+- **Files**: `labelpaw/mcrec/project.py`, `dtw_dataset.py`, `dtw_dialog.py`, `sequence_export.py` (unchanged in this change), `window.py`, `export_registry.py`, `providers/model_config.py`, `providers/process_client.py`, `model_dialog.py`, `TrainingPlatform/ui/views/dataset_view.py`, `labelpaw/tests/test_mcrec.py`, `TODO.md`, `AGENTS.md`, `DEVLOG.md`.
+- **Risks**: TrainingPlatform UI change is compile-checked only because local monkeyqt 0.2.5 lacks `MkMessageBox` (main window/TrainingPlatform still cannot launch here). DTW clips reference raw MCIS skeleton tracks only (`camera_id + person_id`), require >=2 confirmed frames, and there is no action inference inside the reviewer yet. Multi-session export, multi-camera side-by-side, Sapiens2 308 joint mapping, OBB export and exe packaging remain open.
+- **Verification**: 54 unittest cases OK (new: action clip add/remove/invalid ranges, clip extraction, DTW bundle + skip short clip + save/load, DtwDialog add/train/delete flow, export registry roundtrip + filtering missing datasets, YOLO conf settings/dialog roundtrip). Real session smoke for DtwDialog on `MCRec_261216172510` track cam 0 person 30 frames 1238..1240: 2 usable clips, 1 single-frame clip skipped, LOO 2/2 (100%), threshold calibrated; dialog and report screenshots inspected. Compile passes for changed modules and `TrainingPlatform/ui/views/dataset_view.py`.
+- **Lesson**: Creating QWidget-based test fixtures without an existing `QApplication` aborts the test process without a Python traceback; ensure a QApplication exists in dialog tests (or keep them in the Qt smoke test class).
+
 ## [2026-12-16 19:45] Change #6: YOLO providers, manual object editing, batch resume/live refresh, global IDs and DTW core
 
 - **Purpose**: Close the re-prelabel loop with trained YOLO weights, add manual correction tools, and execute the remaining feasible TODO items (P1/P2/P3) after merging Change #1-#5 to main (`203c441`).

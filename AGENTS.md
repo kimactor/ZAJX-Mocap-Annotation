@@ -18,7 +18,8 @@
 
 - `labelpaw/mcrec/`：MCRec 会话读取、骨架 Schema、overlay 项目存储、校对 UI（`window.py`、`canvas.py`）、模型设置弹窗（`model_dialog.py`）、共享 AI 预标注逻辑（`prelabel.py`）、批量预标注（`batch_dialog.py`、`batch_job.py`）和 YOLO 导出（`export_yolo.py`，只导出 `confirmed`，按帧号末尾留出验证集）。
 - `labelpaw/mcrec/providers/`：外部模型 worker（`sapiens2_worker.py`、`locateanything_worker.py`、`yolo_worker.py`）、JSONL 协议（`worker_common.py`）、QProcess 客户端（`process_client.py`）、路径配置（`model_config.py`）与 LocateAnything 答案解析（`locate_parsing.py`）。
-- `labelpaw/mcrec/dtw.py`、`sequence_export.py`：DTW 后端（缺失点掩码、归一化、模板分类、拒识阈值、评估、JSON 模型包）与已确认骨架轨迹序列导出（按 `camera_id + person_id`，不含无跨帧 ID 的 extras）；UI 尚未接入。
+- `labelpaw/mcrec/dtw.py`、`dtw_dataset.py`、`dtw_dialog.py`、`sequence_export.py`：DTW 后端（缺失点掩码、归一化、模板分类、拒识阈值、评估、JSON 模型包）、overlay 动作片段（`data["actions"]`）到 DTW 的桥接与留一评估、DTW 对话框（动作片段/序列导出/模板构建/模型包保存）以及已确认骨架轨迹序列导出（按 `camera_id + person_id`，不含无跨帧 ID 的 extras）。
+- `labelpaw/mcrec/export_registry.py`：导出成功时写 `runs/mcrec_exports.json`，供 TrainingPlatform 数据集导入对话框“最近 MCRec 导出”读取。
 - `models/`：本地大模型目录（不纳入 Git），当前含 `LocateAnything3B/`、`sapiens2-pose-0.8b/`、`sapiens2-pose-0.4b/`；见 `models/README.md`。
 - `labelpaw/config/skeletons/`：内置骨架定义（当前 `coco17.json`）；用户自定义骨架放运行目录 `runs/skeletons/*.json`，格式见 `coco17.json` 与 `skeletons.py`。
 - `labelpaw/config/config/person.json` 是旧标注器的关键点模板，不要与新 Schema 混用。

@@ -134,6 +134,8 @@ class OverlayProject:
             "items": {},
             "extras": {},
             "batch_done": {},
+            "actions": [],
+            "next_action_seq": 1,
             "revision": 0,
             "next_extra_seq": 1,
         }
@@ -161,6 +163,9 @@ class OverlayProject:
         self.data.setdefault("items", {})
         self.data.setdefault("extras", {})
         self.data.setdefault("batch_done", {})
+        if not isinstance(self.data.get("actions"), list):
+            self.data["actions"] = []
+        self.data.setdefault("next_action_seq", 1 + len(self.data["actions"]))
         self.data.setdefault("revision", 0)
         self.data.setdefault("next_extra_seq", 1 + len(self.data["extras"]))
 
@@ -175,6 +180,43 @@ class OverlayProject:
     @property
     def ui_state(self) -> dict:
         return self.data.setdefault("ui_state", {})
+
+    @property
+    def actions(self) -> list:
+        return self.data.setdefault("actions", [])
+
+    def add_action(self, class_name: str, cam_id: int, person_id: Any, start_frame: int, end_frame: int) -> dict:
+        """Add an action clip over a raw skeleton track for DTW training/eval."""
+        name = (class_name or "").strip()
+        if not name:
+            raise ValueError("动作类别不能为空")
+        start, end = int(start_frame), int(end_frame)
+        if start < 0 or end < start:
+            raise ValueError("动作片段帧范围无效")
+        seq = int(self.data.get("next_action_seq", 1))
+        self.data["next_action_seq"] = seq + 1
+        now = datetime.now().isoformat(timespec="seconds")
+        action = {
+            "id": f"action:{seq}",
+            "class_name": name,
+            "cam_id": int(cam_id),
+            "person_id": person_id,
+            "start_frame": start,
+            "end_frame": end,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.actions.append(action)
+        self._bump_revision()
+        return action
+
+    def remove_action(self, action_id: str) -> bool:
+        before = len(self.actions)
+        self.data["actions"] = [action for action in self.actions if action.get("id") != action_id]
+        if len(self.data["actions"]) != before:
+            self._bump_revision()
+            return True
+        return False
 
     def is_extra(self, obs_id: str) -> bool:
         return obs_id in self.extras

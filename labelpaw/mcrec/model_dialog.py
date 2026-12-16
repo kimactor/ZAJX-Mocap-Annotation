@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -83,6 +84,13 @@ class ModelSettingsDialog(QDialog):
         self.edit_yolo_pose.setPlaceholderText("YOLO 姿态权重 best.pt（可选）")
         form.addRow("YOLO 姿态权重:", self._path_row(self.edit_yolo_pose, self._browse_yolo_pose, "权重"))
 
+        self.edit_yolo_conf = QDoubleSpinBox()
+        self.edit_yolo_conf.setRange(0.01, 0.99)
+        self.edit_yolo_conf.setSingleStep(0.05)
+        self.edit_yolo_conf.setDecimals(2)
+        self.edit_yolo_conf.setToolTip("YOLO 检测/姿态预标注的置信度阈值")
+        form.addRow("YOLO 置信度阈值:", self.edit_yolo_conf)
+
         self.edit_device = QLineEdit()
         self.edit_device.setPlaceholderText("cuda:0")
         form.addRow("推理设备:", self.edit_device)
@@ -123,6 +131,7 @@ class ModelSettingsDialog(QDialog):
         self.edit_yolo_python.setText(settings.yolo_python)
         self.edit_yolo_detect.setText(settings.yolo_detect_weights)
         self.edit_yolo_pose.setText(settings.yolo_pose_weights)
+        self.edit_yolo_conf.setValue(float(getattr(settings, "yolo_conf", 0.25) or 0.25))
         self.edit_device.setText(settings.device or "cuda:0")
         self.lbl_validation.setText("")
 
@@ -222,6 +231,7 @@ class ModelSettingsDialog(QDialog):
             yolo_python=self.edit_yolo_python.text().strip(),
             yolo_detect_weights=self.edit_yolo_detect.text().strip(),
             yolo_pose_weights=self.edit_yolo_pose.text().strip(),
+            yolo_conf=float(self.edit_yolo_conf.value()),
             device=device,
             config_path=self._original_path,
         )

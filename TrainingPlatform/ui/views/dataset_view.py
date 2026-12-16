@@ -7,7 +7,7 @@ from monkeyqt.themes.engine import ThemeEngine as _MkThemeEngine
 import os
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QTableWidget, QTableWidgetItem, QHeaderView,
-                               QFileDialog, QDialog, QFrame,
+                               QFileDialog, QInputDialog, QDialog, QFrame,
                                QPushButton, QGraphicsDropShadowEffect)
 from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt, QPoint
@@ -22,7 +22,7 @@ class ImportDatasetDialog(QDialog):
         self.setWindowTitle("导入/上传 YOLO 数据集")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.resize(540, 420)
+        self.resize(660, 440)
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(14, 14, 14, 14)
@@ -93,10 +93,15 @@ class ImportDatasetDialog(QDialog):
         btn_browse_zip = MkButton("从 .zip 导入解压")
         btn_browse_zip.clicked.connect(self.browse_zip)
 
+        btn_recent_mcrec = MkButton("最近 MCRec 导出")
+        btn_recent_mcrec.setToolTip("读取 MCRec 校对窗口最近导出的 YOLO 检测/姿态数据集")
+        btn_recent_mcrec.clicked.connect(self.browse_recent_mcrec)
+
         path_layout = QHBoxLayout()
         path_layout.addWidget(self.input_path)
         path_layout.addWidget(btn_browse)
         path_layout.addWidget(btn_browse_zip)
+        path_layout.addWidget(btn_recent_mcrec)
 
         form = MkForm()
         form.add_row("所属项目:", self.combo_project)
@@ -148,6 +153,40 @@ class ImportDatasetDialog(QDialog):
         if d:
             self.input_path.setText(d)
             self.run_inspection(d)
+
+    def browse_recent_mcrec(self):
+        try:
+            from labelpaw.mcrec.export_registry import recent_exports
+            recent = recent_exports()
+        except Exception as e:
+            MkMessageBox.error(self, "读取失败", str(e))
+            return
+        if not recent:
+            MkMessageBox.warning(
+                self, "没有记录",
+                "还没有找到可用的 MCRec 导出数据集。请先在 MCRec 校对窗口导出 YOLO 检测/姿态数据集。",
+                cancel_text=None,
+            )
+            return
+        labels = []
+        for entry in recent:
+            task_text = "姿态" if entry.get("task") == "pose" else "检测"
+            labels.append(
+                f"[{task_text}] {entry.get('session', '')} · {os.path.basename(entry.get('dataset_dir', ''))} · {entry.get('updated_at', '')}"
+            )
+        idx = 0
+        if len(labels) > 1:
+            value, ok = QInputDialog.getItem(self, "选择最近 MCRec 导出", "数据集:", labels, 0, False)
+            if not ok:
+                return
+            idx = labels.index(value)
+        entry = recent[idx]
+        dataset_dir = entry.get("dataset_dir", "")
+        self.input_path.setText(dataset_dir)
+        if not self.input_name.text().strip():
+            task_text = "pose" if entry.get("task") == "pose" else "detect"
+            self.input_name.setText(f"{entry.get('session', 'MCRec')}_{task_text}")
+        self.run_inspection(dataset_dir)
 
     def browse_zip(self):
         zip_f, _ = QFileDialog.getOpenFileName(self, "选择数据集 Zip 压缩包", "", "Zip Archives (*.zip)")

@@ -81,7 +81,11 @@ class ModelService(QObject):
             env = QProcessEnvironment.systemEnvironment()
             env.insert("PYTHONIOENCODING", "utf-8")
             env.insert("PYTHONUTF8", "1")
-            args = ["-u", script, "--model", model, "--task", task, "--device", settings.device.strip() or "cuda:0"]
+            args = [
+                "-u", script, "--model", model, "--task", task,
+                "--device", settings.device.strip() or "cuda:0",
+                "--conf", f"{float(getattr(settings, 'yolo_conf', 0.25) or 0.25):.2f}",
+            ]
             return python, args, env
         else:
             raise ValueError(f"未知模型提供方: {provider}")

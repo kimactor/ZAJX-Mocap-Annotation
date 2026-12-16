@@ -20,6 +20,7 @@ class ModelSettings:
     yolo_python: str = ""
     yolo_detect_weights: str = ""
     yolo_pose_weights: str = ""
+    yolo_conf: float = 0.25
     device: str = "cuda:0"
     config_path: str = field(default="", repr=False, compare=False)
 
@@ -73,6 +74,7 @@ def default_model_settings() -> ModelSettings:
         yolo_python=yolo_python,
         yolo_detect_weights="",
         yolo_pose_weights="",
+        yolo_conf=0.25,
         device="cuda:0",
     )
 
@@ -99,6 +101,9 @@ def load_model_settings(path: str | None = None) -> ModelSettings:
                     value = data.get(key)
                     if isinstance(value, str) and value.strip():
                         setattr(settings, key, value.strip())
+                conf_value = data.get("yolo_conf")
+                if isinstance(conf_value, (int, float)) and 0.0 < float(conf_value) < 1.0:
+                    settings.yolo_conf = float(conf_value)
         except (OSError, ValueError):
             pass
     return settings
