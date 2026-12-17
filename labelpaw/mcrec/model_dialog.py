@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -12,12 +13,15 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
+
+from labelpaw.config.paths import get_app_root_dir
 
 from .providers.model_config import ModelSettings, default_model_settings, save_model_settings
 
@@ -78,11 +82,23 @@ class ModelSettingsDialog(QDialog):
 
         self.edit_yolo_detect = QLineEdit()
         self.edit_yolo_detect.setPlaceholderText("YOLO 检测权重 best.pt（可选）")
-        form.addRow("YOLO 检测权重:", self._path_row(self.edit_yolo_detect, self._browse_yolo_detect, "权重"))
+        form.addRow(
+            "YOLO 检测权重:",
+            self._path_row(
+                self.edit_yolo_detect, self._browse_yolo_detect, "权重",
+                extra=("最近训练", lambda: self._browse_recent_yolo_weight("detect")),
+            ),
+        )
 
         self.edit_yolo_pose = QLineEdit()
         self.edit_yolo_pose.setPlaceholderText("YOLO 姿态权重 best.pt（可选）")
-        form.addRow("YOLO 姿态权重:", self._path_row(self.edit_yolo_pose, self._browse_yolo_pose, "权重"))
+        form.addRow(
+            "YOLO 姿态权重:",
+            self._path_row(
+                self.edit_yolo_pose, self._browse_yolo_pose, "权重",
+                extra=("最近训练", lambda: self._browse_recent_yolo_weight("pose")),
+            ),
+        )
 
         self.edit_yolo_conf = QDoubleSpinBox()
         self.edit_yolo_conf.setRange(0.01, 0.99)
@@ -113,7 +129,7 @@ class ModelSettingsDialog(QDialog):
 
         self._set_settings(settings)
 
-    def _path_row(self, edit: QLineEdit, browse_callback, button_text: str) -> QHBoxLayout:
+    def _path_row(self, edit: QLineEdit, browse_callback, button_text: str, extra=None) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(6)
         row.addWidget(edit, 1)
@@ -121,6 +137,13 @@ class ModelSettingsDialog(QDialog):
         button.setFixedWidth(72)
         button.clicked.connect(browse_callback)
         row.addWidget(button)
+        if extra is not None:
+            extra_text, extra_callback = extra
+            extra_button = QPushButton(extra_text)
+            extra_button.setFixedWidth(82)
+            extra_button.setToolTip("从应用 runs 目录中选择最近训练生成的 best.pt / last.pt 权重")
+            extra_button.clicked.connect(extra_callback)
+            row.addWidget(extra_button)
         return row
 
     def _set_settings(self, settings: ModelSettings) -> None:
@@ -193,6 +216,56 @@ class ModelSettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "选择 YOLO 姿态权重", start, "PyTorch 权重 (*.pt);;所有文件 (*.*)")
         if path:
             self.edit_yolo_pose.setText(path)
+
+    @staticmethod
+    def _recent_trained_weights(limit: int = 30) -> list[str]:
+        runs_dir = os.path.join(get_app_root_dir(), "runs")
+        if not os.path.isdir(runs_dir):
+            return []
+        found: list[tuple[float, str]] = []
+        for root, dirs, files in os.walk(runs_dir):
+            dirs[:] = [name for name in dirs if name not in ("datasets", "mcrec_projects", "mcrec_dtw", "mcrec_sequences")]
+            for filename in files:
+                if filename in ("best.pt", "last.pt"):
+                    path = os.path.join(root, filename)
+                    try:
+                        found.append((os.path.getmtime(path), path))
+                    except OSError:
+                        pass
+        found.sort(key=lambda item: item[0], reverse=True)
+        return [path for _, path in found[: max(1, int(limit))]]
+
+    def _browse_recent_yolo_weight(self, task: str) -> None:
+        candidates = self._recent_trained_weights()
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "最近训练权重",
+                f"在 {os.path.join(get_app_root_dir(), 'runs')} 下没有找到 best.pt / last.pt 训练输出。",
+            )
+            return
+        labels = []
+        for path in candidates:
+            try:
+                stamp = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%m-%d %H:%M")
+            except OSError:
+                stamp = "?"
+            labels.append(f"[{stamp}] {os.path.relpath(path, get_app_root_dir())}")
+        value, ok = QInputDialog.getItem(
+            self,
+            "选择最近训练权重",
+            f"最近训练的 YOLO 权重（检测和姿态需与任务匹配，不匹配时预标注会报错）:",
+            labels,
+            0,
+            False,
+        )
+        if not ok:
+            return
+        chosen = candidates[labels.index(value)]
+        if task == "pose":
+            self.edit_yolo_pose.setText(chosen)
+        else:
+            self.edit_yolo_detect.setText(chosen)
 
     def _validate_path(self, label: str, path: str, want_dir: bool) -> str:
         if not path:

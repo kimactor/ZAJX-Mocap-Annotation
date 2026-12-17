@@ -48,6 +48,7 @@ class FrameCanvas(QWidget):
         self._show_skeletons = True
         self._show_objects = True
         self._show_rejected = False
+        self._show_raw_ghost = False
         self._placing_joint: Optional[tuple[str, int]] = None
         self._drag: Optional[dict] = None
         self._box_mode = False
@@ -91,6 +92,10 @@ class FrameCanvas(QWidget):
         self._show_skeletons = show_skeletons
         self._show_objects = show_objects
         self._show_rejected = show_rejected
+        self.update()
+
+    def set_show_raw_ghost(self, enabled: bool) -> None:
+        self._show_raw_ghost = bool(enabled)
         self.update()
 
     def begin_place_joint(self, obs_id: str, joint_index: int) -> None:
@@ -264,6 +269,8 @@ class FrameCanvas(QWidget):
             rect = QRectF(tl, br).normalized()
             painter.drawRect(rect)
 
+        if item.kind == KIND_SKELETON and self._show_raw_ghost and item.keypoints_overridden:
+            self._draw_raw_ghost(painter, item)
         if item.kind == KIND_SKELETON and item.keypoints:
             self._draw_skeleton(painter, item, selected, color)
 
@@ -279,6 +286,34 @@ class FrameCanvas(QWidget):
         for cx, cy in self._bbox_corners(item.bbox):
             p = self._to_view(cx, cy)
             painter.drawRect(QRectF(p.x() - half, p.y() - half, half * 2, half * 2))
+
+    def _draw_raw_ghost(self, painter: QPainter, item: ReviewItem) -> None:
+        """Draw the raw MCIS keypoints faintly when the current pose was overridden."""
+        raw_points = item.raw_keypoints or []
+        schema = self._schema
+        points: dict[int, QPointF] = {}
+        for index, point in enumerate(raw_points):
+            if point is None:
+                continue
+            try:
+                x, y = float(point[0]), float(point[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            points[index] = self._to_view(x, y)
+        ghost_color = QColor(148, 163, 184)
+        bone_pen = QPen(ghost_color, 1.4, Qt.DashLine)
+        painter.setPen(bone_pen)
+        painter.setBrush(Qt.NoBrush)
+        if schema:
+            for a, b in schema.edges:
+                if a in points and b in points:
+                    painter.drawLine(points[a], points[b])
+        painter.setPen(QPen(ghost_color, 1.2))
+        painter.setBrush(QBrush(QColor(148, 163, 184, 140)))
+        for point in points.values():
+            painter.drawEllipse(point, 2.6, 2.6)
 
     def _draw_skeleton(self, painter: QPainter, item: ReviewItem, selected: bool, color: QColor) -> None:
         keypoints = item.keypoints or []

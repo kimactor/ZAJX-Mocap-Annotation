@@ -20,6 +20,16 @@
 >
 > Older entries: see DEVLOG-archive/ (once archiving starts).
 
+## [2026-12-17 10:55] Change #8: Training YAML prefill, recent trained YOLO weights, DTW bundle inference and raw-pose compare
+
+- **Purpose**: Finish remaining feasible TODO items after Change #7 (P1/P2): TrainingPlatform YAML prefill and weight selection, DTW bundle inference test, raw MCIS vs Sapiens2 overlay comparison.
+- **Approach**: Added a "最近 MCRec 导出" button in the train create dialog YAML editor header; it filters `runs/mcrec_exports.json` by current task (detect/pose), lets the user pick when multiple, sets `_uploaded_yaml_path`, formats the YAML via existing `format_filtered_yaml`, and refreshes the CLI command. Added "最近训练" buttons next to YOLO detect/pose weight fields in ModelSettingsDialog scanning `<app_root>/runs` for newest `best.pt`/`last.pt` (excluding dataset/project output dirs) and filling the chosen path. Added "加载模型包测试当前片段..." to the DTW train tab: loads a `.dtwpack.json`, extracts the current clip's confirmed raw skeleton track using tab-1 fields, predicts with the saved threshold, and appends label/distance/top-k to the report. Added `原始对比` checkbox and canvas ghost drawing of raw keypoints behind overridden skeleton poses.
+- **Proposal**: Keep weight selection manual via recent-file picker (task mismatch is validated by yolo_worker).
+- **Decision**: Implemented the items above. Attempted to upgrade MonkeyQt from the GitHub main archive as a last try for main-window verification; archive is also version 0.2.5 without MkMessageBox, so runtime verification stays blocked in this environment.
+- **Files**: `TrainingPlatform/ui/views/dialogs/train_create_dialog.py`, `labelpaw/mcrec/model_dialog.py`, `labelpaw/mcrec/dtw_dialog.py`, `labelpaw/mcrec/canvas.py`, `labelpaw/mcrec/window.py`, `labelpaw/tests/test_mcrec.py`, `TODO.md`, `AGENTS.md`, `DEVLOG.md`.
+- **Risks**: TrainingPlatform dialog changes are only compile-checked (no compatible MonkeyQt). Recent-weight scan lists both tasks; wrong task is reported by yolo_worker at load. DTW inference test uses tab-1 fields, not the selected overlay item; saved bundle threshold uses calibrated value from build time. Ghost compare draws only when the item's keypoints were overridden and raw keypoints exist.
+- **Verification**: 54 unittest cases OK (extended: DtwDialog saves a bundle then predicts the same clip with `_predict_clip_with_bundle`, report contains 模型包测试 and label wave; raw ghost toggle propagates to canvas; existing suites). `py_compile` passes for train_create_dialog.py, model_dialog.py, dtw_dialog.py, dtw_dataset.py, window.py, canvas.py.
+
 ## [2026-12-17 00:27] Change #7: DTW action clip UI, export registry for TrainingPlatform, YOLO threshold, configurable val split
 
 - **Purpose**: Continue TODO P1/P2 items: make DTW backend usable from the app, connect MCRec exports to TrainingPlatform dataset import, expose YOLO confidence threshold and export val ratio.

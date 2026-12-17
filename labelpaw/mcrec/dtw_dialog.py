@@ -28,7 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .dtw_dataset import build_dtw_bundle, save_dtw_bundle
+from .dtw import DtwClassifier
+from .dtw_dataset import build_dtw_bundle, extract_clip_sequence, save_dtw_bundle
 from .project import KIND_SKELETON, OverlayProject, ReviewItem
 from .sequence_export import export_skeleton_sequences
 from .session import MCRecSession
@@ -323,8 +324,12 @@ class DtwDialog(QDialog):
         self.btn_save_bundle = QPushButton("保存 DTW 模型包...")
         self.btn_save_bundle.setEnabled(False)
         self.btn_save_bundle.clicked.connect(self._save_bundle)
+        self.btn_test_bundle = QPushButton("加载模型包测试当前片段...")
+        self.btn_test_bundle.setToolTip("用选中的模型包对第 1 页当前填写的 相机/人物/帧范围 已确认骨架序列做动作预测")
+        self.btn_test_bundle.clicked.connect(self._test_with_bundle)
         btn_row.addWidget(self.btn_train)
         btn_row.addWidget(self.btn_save_bundle)
+        btn_row.addWidget(self.btn_test_bundle)
         btn_row.addStretch(1)
         layout.addLayout(btn_row)
 
@@ -415,3 +420,52 @@ class DtwDialog(QDialog):
             return
         self.txt_report.appendPlainText(f"\n已保存模型包: {path}")
         QMessageBox.information(self, "保存 DTW 模型包", f"已保存:\n{path}")
+
+    def _test_with_bundle(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 DTW 模型包",
+            os.path.join(os.path.dirname(self.project.path), "mcrec_dtw"),
+            "DTW 模型包 (*.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        self._predict_clip_with_bundle(path)
+
+    def _predict_clip_with_bundle(self, bundle_path: str) -> Optional[dict]:
+        try:
+            classifier = DtwClassifier.load(bundle_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "加载 DTW 模型包失败", str(exc))
+            return None
+        person_text = self.edit_action_person.text().strip()
+        if not person_text:
+            QMessageBox.warning(self, "测试当前片段", "请在第 1 页填写动作片段的相机、人物 ID 和帧范围。")
+            return None
+        person_id: object = int(person_text) if person_text.lstrip("-").isdigit() else person_text
+        start = self.spin_action_start.value()
+        end = self.spin_action_end.value()
+        clip = {
+            "cam_id": int(self.combo_action_cam.currentData()),
+            "person_id": person_id,
+            "start_frame": start,
+            "end_frame": end,
+        }
+        frames, keypoints, _ = extract_clip_sequence(
+            self.session, self.project, clip, self.schema.kpt_count if self.schema else 0
+        )
+        if len(frames) < 2:
+            QMessageBox.warning(self, "测试当前片段", f"该片段只有 {len(frames)} 帧已确认原始骨架，至少需要 2 帧。")
+            return None
+        result = classifier.predict(keypoints)
+        top_text = ", ".join(f"{label}={float(distance):.4f}" for label, distance in result["top"][:3])
+        rejected_text = " [拒识]" if result["rejected"] else ""
+        line = (
+            f"\n[模型包测试] {os.path.basename(bundle_path)}\n"
+            f"  片段: cam {clip['cam_id']} · person {person_id} · 帧 {start}~{end} · 已确认帧数 {len(frames)}\n"
+            f"  预测: {result['label']}{rejected_text}（best={result['best_class']}, distance={result['best_distance']:.4f}）\n"
+            f"  Top: {top_text}"
+        )
+        self.txt_report.appendPlainText(line)
+        self.lbl_clip_status.setText(f"模型包测试: {result['label']}（距离 {result['best_distance']:.4f}）")
+        return result

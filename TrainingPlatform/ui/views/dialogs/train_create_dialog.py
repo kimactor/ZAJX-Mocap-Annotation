@@ -23,7 +23,7 @@ import yaml
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, 
                                QWidget, QFileDialog, QScrollArea, QFrame,
                                QPushButton, QGraphicsDropShadowEffect, QComboBox, QApplication,
-                               QPlainTextEdit, QToolButton, QStackedWidget)
+                               QPlainTextEdit, QToolButton, QStackedWidget, QInputDialog)
 from PySide6.QtGui import (QColor, QPainter, QPainterPath, QPolygonF, QBrush, QPen, QCursor,
                            QFont, QSyntaxHighlighter, QTextCharFormat, QLinearGradient, QPixmap)
 from PySide6.QtCore import (Qt, Signal, QPoint, QPointF, QRect, QRectF, QPropertyAnimation, 
@@ -2162,6 +2162,12 @@ class TrainCreateDialog(QDialog):
         self.btn_upload_yaml.clicked.connect(self._upload_and_parse_yaml)
         l_dh.addWidget(self.btn_upload_yaml)
 
+        self.btn_recent_mcrec_yaml = QPushButton("最近 MCRec 导出")
+        self.btn_recent_mcrec_yaml.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_recent_mcrec_yaml.setToolTip("读取 MCRec 校对窗口最近导出的同类数据集 YAML 并填入")
+        self.btn_recent_mcrec_yaml.clicked.connect(self._use_recent_mcrec_yaml)
+        l_dh.addWidget(self.btn_recent_mcrec_yaml)
+
         self.btn_reset_yaml = QPushButton("重置模板")
         self.btn_reset_yaml.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset_yaml.clicked.connect(self._reset_yaml_template)
@@ -3161,6 +3167,43 @@ class TrainCreateDialog(QDialog):
                 MkMessage.success(self, f"已成功解析并提取必要参数: {os.path.basename(file_path)}")
         except Exception as e:
             MkMessage.error(self, f"解析 YAML 文件失败: {str(e)}")
+        finally:
+            self._is_showing_sub_dialog = False
+
+    def _use_recent_mcrec_yaml(self):
+        self._is_showing_sub_dialog = True
+        try:
+            from labelpaw.mcrec.export_registry import recent_exports
+
+            is_pose = (self.task_type or "detect").lower() in ("pose", "keypoint", "kpt", "keypoints")
+            target_task = "pose" if is_pose else "detect"
+            entries = [
+                entry for entry in recent_exports()
+                if entry.get("task") == target_task and os.path.isfile(str(entry.get("yaml_path", "")))
+            ]
+            if not entries:
+                MkMessage.warning(self, f"没有可用的 MCRec {('姿态' if is_pose else '检测')} 导出记录，请先在 MCRec 校对窗口导出数据集。")
+                return
+            labels = []
+            for entry in entries:
+                labels.append(
+                    f"{entry.get('session', '')} · {entry.get('instances', 0)} 实例 · "
+                    f"train {entry.get('train_images', 0)} / val {entry.get('val_images', 0)} · {entry.get('updated_at', '')}"
+                )
+            idx = 0
+            if len(labels) > 1:
+                value, ok = QInputDialog.getItem(self, "选择最近 MCRec 导出", "数据集 YAML:", labels, 0, False)
+                if not ok:
+                    return
+                idx = labels.index(value)
+            yaml_path = str(entries[idx]["yaml_path"])
+            self._uploaded_yaml_path = yaml_path.replace("\\", "/")
+            formatted_yaml = format_filtered_yaml(yaml_path, self.task_type)
+            self.yaml_editor.set_yaml_text(formatted_yaml)
+            self._update_cli_command()
+            MkMessage.success(self, f"已载入 MCRec 导出 YAML: {os.path.basename(yaml_path)}")
+        except Exception as e:
+            MkMessage.error(self, f"读取 MCRec 导出失败: {str(e)}")
         finally:
             self._is_showing_sub_dialog = False
 

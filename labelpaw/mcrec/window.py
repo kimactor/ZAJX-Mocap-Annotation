@@ -282,9 +282,12 @@ class McrecReviewWindow(QMainWindow):
         self.chkObject = QCheckBox("物体")
         self.chkObject.setChecked(True)
         self.chkRejected = QCheckBox("已弃用")
+        self.chkRawGhost = QCheckBox("原始对比")
+        self.chkRawGhost.setToolTip("修改过关键点的骨架（例如 Sapiens2 重标）在后层用灰色虚线显示 MCIS 原始关键点")
         row2.addWidget(self.chkSkeleton)
         row2.addWidget(self.chkObject)
         row2.addWidget(self.chkRejected)
+        row2.addWidget(self.chkRawGhost)
         outer.addLayout(row2)
 
         # Row 3: AI pre-annotation
@@ -461,6 +464,7 @@ class McrecReviewWindow(QMainWindow):
         self.chkSkeleton.toggled.connect(self._on_layers_changed)
         self.chkObject.toggled.connect(self._on_layers_changed)
         self.chkRejected.toggled.connect(self._on_layers_changed)
+        self.chkRawGhost.toggled.connect(self._on_layers_changed)
         self.listItems.currentItemChanged.connect(self._on_list_selection_changed)
         self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.itemEdited.connect(self._on_item_edited)
@@ -700,6 +704,7 @@ class McrecReviewWindow(QMainWindow):
             return
         show_rejected = self.chkRejected.isChecked()
         self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), show_rejected)
+        self.canvas.set_show_raw_ghost(self.chkRawGhost.isChecked())
         if self.selected_id:
             item = self._item_by_id(self.selected_id)
             if item is None or not self._visible_in_ui(item):
@@ -735,6 +740,7 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.set_schema(self.schema)
         self.canvas.set_image(image)
         self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), self.chkRejected.isChecked())
+        self.canvas.set_show_raw_ghost(self.chkRawGhost.isChecked())
         self.canvas.set_items(self.items)
         self.canvas.set_selected(self.selected_id)
         self._refresh_list()
