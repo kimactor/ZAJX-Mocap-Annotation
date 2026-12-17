@@ -20,6 +20,17 @@
 >
 > Older entries: see DEVLOG-archive/ (once archiving starts).
 
+## [2026-12-17 11:53] Change #9: Package standalone MCRec review app as Windows exe
+
+- **Purpose**: Deliver a runnable packaged exe for the new MCRec workflow; legacy main.py/TrainingPlatform shell could not be packaged/run here because MonkeyQt 0.2.5 lacks `MkMessageBox` and chart/skeleton components expected by TrainingPlatform.
+- **Approach**: Added `packaging/mcrec_launcher.py` (windowed entry redirecting missing console streams to devnull), `packaging/mcrec.spec` (PyInstaller onefile/windowed, excludes torch/transformers/ultralytics/scipy/pandas/matplotlib, bundles skeleton JSON/MD and provider `.py` files as data so external env workers have real paths), and `packaging/README.md`. Built with PyInstaller 6.22.2 in the `label` env.
+- **Proposal**: Keep models and heavy AI/TrainingPlatform runtimes external; exe contains UI + numpy, and users configure model/env paths in the UI; `runs/` sits next to the exe.
+- **Decision**: Produced `dist/LabelPaw-MCRec.exe` (59,334,045 bytes). Added `build/`, `dist/` to `.gitignore`; added `dist/使用说明.txt` (not tracked). Pushed `main` commits up to `4834223` to `origin/main` before packaging.
+- **Files**: `packaging/mcrec_launcher.py`, `packaging/mcrec.spec`, `packaging/README.md`, `.gitignore`, `DEVLOG.md`, `TODO.md`, `AGENTS.md`.
+- **Risks**: Exe needs writable directory for `runs/` and default `models/` path is `<exe_dir>/models`, so users either copy `models/` next to exe or set paths in 模型设置. AI workers still need configured external Python env and model files; models are not bundled. This exe does NOT include the legacy LabelPaw annotation window or TrainingPlatform UI. Onefile extraction adds startup time.
+- **Verification**: PyInstaller build completed successfully; Analysis TOC confirmed `sapiens2_worker.py`, `locateanything_worker.py`, `yolo_worker.py`, `coco17.json` are bundled. Launched `dist/LabelPaw-MCRec.exe D:\data\MCRec_261216172510`: child window title `MCRec 多视角校对 — MCRec_261216172510`; PrintWindow capture showed all 6 cameras/2396 frames, UI controls and session image rendered; overlay written under exe-side `runs/mcrec_projects/`; test-created `dist/runs` and debug exe removed afterwards. `unittest` 54 tests passed before packaging.
+- **Lesson**: For PyInstaller onefile windowed smoke tests, the process started via Start-Process is the bootloader parent with no window; find the child process with non-zero MainWindowHandle/MainWindowTitle, and use PrintWindow for a reliable capture. A console debug build is useful for diagnosing startup errors.
+
 ## [2026-12-17 10:55] Change #8: Training YAML prefill, recent trained YOLO weights, DTW bundle inference and raw-pose compare
 
 - **Purpose**: Finish remaining feasible TODO items after Change #7 (P1/P2): TrainingPlatform YAML prefill and weight selection, DTW bundle inference test, raw MCIS vs Sapiens2 overlay comparison.

@@ -13,9 +13,12 @@
 
 ## P1 优先（收尾闭环与交付）
 
-1. **主程序与 exe 打包验证**
-   - `label` 环境与 GitHub main 归档的 `monkeyqt` 都是 0.2.5，缺少 TrainingPlatform 需要的 `MkMessageBox` 等组件，`main.py` 无法导入，主窗口按钮和 TrainingPlatform 改动的 UI 未运行验证；需在真实运行环境安装与仓库代码匹配的 MonkeyQt 版本后验证「MCRec 校对」「最近 MCRec 导出」「最近训练」按钮。
-   - PyInstaller 收集 `labelpaw/mcrec/providers/*.py`（作为数据文件）、`labelpaw/config/skeletons/*.json`、DTW 新模块；打包后烟雾测试外部环境/模型路径配置、单帧预标注、批量、导出。
+1. **MCRec exe 已构建（`dist/LabelPaw-MCRec.exe`）**
+   - 已用 `packaging/mcrec.spec` 打出单文件 MCRec 工作台 exe 并通过真实会话启动/截图烟雾测试；`models/` 与重型 AI 运行环境仍外置，需在「模型设置」配置路径（详见 `packaging/README.md`）。
+   - 待补：在 exe 内实际配置外部 env 后跑一次 Sapiens2/LocateAnything/YOLO 预标注（当前仅验证了窗口、会话加载与数据文件打包）。
+2. **旧版 LabelPaw 主窗口与 TrainingPlatform 打包（阻塞）**
+   - `label` 环境与 GitHub main 归档的 `monkeyqt` 都是 0.2.5，缺少 TrainingPlatform 需要的 `MkMessageBox`、`MkSkeleton`、chart 组件等，`main.py` 无法导入，旧版主窗口与 TrainingPlatform 改动（最近 MCRec 导出/最近训练按钮）未运行验证；需在真实运行环境安装匹配的 MonkeyQt 版本后验证并考虑把旧版主窗口一起打包。
+   - 若需要单个 exe 同时包含旧版标注器，需解决 torch/PIL/ultralytics 依赖与 MonkeyQt 组件兼容。
 
 ## P2 第二阶段 / 规模化
 

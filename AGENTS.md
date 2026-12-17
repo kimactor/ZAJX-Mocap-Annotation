@@ -27,6 +27,7 @@
 - `labelpaw/config/config/person.json` 是旧标注器的关键点模板，不要与新 Schema 混用。
 - MCRec 项目 overlay 默认保存在应用根目录 `runs/mcrec_projects/<session>_<pathhash>.labelpaw.json`；模型路径配置保存在 `runs/mcrec_models.json`。
 - `TODO.md`：后续优先级（P1/P2/P3/暂不做）与已知缺口；`DEVLOG.md`：已做改动与验证记录。
+- `packaging/`：`mcrec.spec` + `mcrec_launcher.py` 用 PyInstaller 打单文件 `dist/LabelPaw-MCRec.exe`（MCRec 工作台，不含旧版 main.py/TrainingPlatform 壳）；构建命令与说明见 `packaging/README.md`。`build/`、`dist/`、`models/` 不入库。
 
 ## Conventions
 
