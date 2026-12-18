@@ -1,22 +1,22 @@
 # MCRec 校对工作台打包
 
-当前打包目标：`dist/LabelPaw-MCRec.exe`（单文件、无控制台窗口，带 LabelPaw logo 图标），包含本次开发的 MCRec 多视角校对、模型配置（Sapiens2 / LocateAnything3B / YOLO11s / RTMO / RTMPose / RTMW）、后台下载任务、来源着色与复选显隐、LocateAnything 粗标建议对话框、姿态/物体分组界面、显存保护、AI 预标注、批量预标注、YOLO 导出与 DTW 动作识别界面。
+当前打包目标：`dist/ZAJX-Mocap-Annotation.exe`（单文件、无控制台窗口，带像素龙 LOGO（`assets/logo.ico`）图标，产品名 ZAJX Mocap Annotation 动捕标注平台），包含本次开发的 MCRec 多视角校对、模型配置（Sapiens2 / LocateAnything3B / YOLO11s / RTMO / RTMPose / RTMW）、后台下载任务、来源着色与复选显隐、LocateAnything 粗标建议对话框、姿态/物体分组界面、显存保护、AI 预标注、批量预标注、YOLO 导出与 DTW 动作识别界面。
 
 ## 构建
 
 ```powershell
 C:\Users\max\miniconda3\envs\label\python.exe packaging\build_rtm_addon.py   # 若 packaging\vendor\rtm-py312-win64.zip 缺失
-C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\mcrec.spec --noconfirm
+C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\zajx_mocap_annotation.spec --noconfirm
 ```
 
-- 入口：`packaging/mcrec_launcher.py` → `labelpaw.mcrec.__main__`
-- 配置：`packaging/mcrec.spec`
-- 随 exe 打入的数据：`labelpaw/config/skeletons/*.json`、`labelpaw/mcrec/providers/*.py`（含 `rtm_pose_worker.py`；外部环境需要按真实路径执行这些 worker 脚本，因此作为数据文件复制，而不是编译进 PYZ）、`assets/logo.png`、`assets/logo-64.png`、`assets/logo.ico`、`packaging/vendor/rtm-py312-win64.zip`（ONNX Runtime GPU/CPU 1.22.0 + rtmlib 0.0.16 + 依赖，约 215 MB，供 RTMO/RTMPose/RTMW 安装时解压到共享运行环境；该 zip 已 gitignore，不入库，由 `packaging/build_rtm_addon.py` 从官方 wheel 生成）；exe 图标使用 `assets/logo.ico`。
+- 入口：`packaging/zajx_mocap_annotation_launcher.py` → `zajx_mocap_annotation.mcrec.__main__`
+- 配置：`packaging/zajx_mocap_annotation.spec`
+- 随 exe 打入的数据：`zajx_mocap_annotation/config/skeletons/*.json`、`zajx_mocap_annotation/mcrec/providers/*.py`（含 `rtm_pose_worker.py`；外部环境需要按真实路径执行这些 worker 脚本，因此作为数据文件复制，而不是编译进 PYZ）、`assets/logo.png`、`assets/logo-64.png`、`assets/logo.ico`、`packaging/vendor/rtm-py312-win64.zip`（ONNX Runtime GPU/CPU 1.22.0 + rtmlib 0.0.16 + 依赖，约 215 MB，供 RTMO/RTMPose/RTMW 安装时解压到共享运行环境；该 zip 已 gitignore，不入库，由 `packaging/build_rtm_addon.py` 从官方 wheel 生成）；exe 图标使用 `assets/logo.ico`。
 - 不打入 exe：`models/` 权重、torch/transformers/ultralytics/Sapiens2/LocateAnything3B 环境、RTMO/RTMPose/RTMW ONNX 权重、训练数据。exe 约 274 MB（其中约 202 MB 为内置 RTM 运行组件）。
 
 ## 运行与模型配置
 
-- 运行：`dist\LabelPaw-MCRec.exe`，或 `dist\LabelPaw-MCRec.exe D:\data\MCRec_xxx` 直接打开会话。
+- 运行：`dist\ZAJX-Mocap-Annotation.exe`，或 `dist\ZAJX-Mocap-Annotation.exe D:\data\MCRec_xxx` 直接打开会话。
 - 主窗口右上角只保留一个「模型配置」按钮（原「模型下载」与「模型设置」已合并）；弹窗页面（可滚动）与下载管理器一致：
   - 共享运行环境卡片 + 模型卡片（Sapiens2 Pose 1B / LocateAnything3B / YOLO11s 检测 / YOLO11s 姿态）+ 姿态系列卡片（RTMO / RTMPose / RTMW，CUDA 优先/CPU 回退）；
   - 每个模型卡片提供「下载并安装 / 重新下载校验」「卸载」，以及「本地权重… / 最近训练（YOLO）/ 清除本地」；RTMO / RTMPose / RTMW 卡片通过“版本”下拉选择真实官方变体（RTMO s/m/l；RTMPose t/s/m/l-256/l-384/x；RTMW m/l-256/l-384/x），同系列安装新变体替换旧变体；
@@ -42,16 +42,16 @@ C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\mcrec.spe
 - 主窗口「模型配置」打开统一管理器：
   - 共享运行环境：从 ModelScope `Maxjin/labelpaw-runtime-base` 下载 `labelpaw-runtime-py312-torch271-cu128-win64.zip`（约 3.59 GiB），校验 SHA256，解压到 `<exe同级>/data/runtime-base/py312-torch271-cu128/`；共享只读，安装一次，下载任意模型时也会自动安装。
   - `Sapiens2 Pose 1B` / `LocateAnything3B` / `YOLO11s 检测` / `YOLO11s 姿态`：按 `bundles_manifest.json` 从 `facebook/sapiens2-pose-1b`、`nv-community/LocateAnything-3B`、`Ultralytics/YOLO11` 的固定 revision 下载所需文件并逐个校验 SHA256，在 `<exe同级>/data/bundles/<id>/` 创建私有 `venv`（继承基础运行时）、专属缓存目录并运行 worker 加载自检；通过后自动生效并保存到模型配置。
-  - `RTMO-s/m/l`、`RTMPose-t/s/m/l-256/l-384/x`、`RTMW-m/l-256/l-384/x`：内置在 `labelpaw/mcrec/rtm_catalog.py`（与远程清单合并，无需重新上传模型仓库），权重从 OpenMMLab 官方直链下载（校验大小 + SHA256，解包 `end2end.onnx` 到 `model/<bundle>.onnx`），同样在独立 bundle 中建 venv 并用 `rtm_pose_worker.py` 自检（自检固定 CPU 避免占显存）；首次安装任意 RTM 模型时会把 exe 内置的 `rtm-py312-win64.zip`（约 215 MB）解压到共享运行环境 `Lib/site-packages`（marker `.labelpaw_addon_rtm.json` 含 sha256，旧版 addon 自动重装），全程无需额外上传或手工装环境。
+  - `RTMO-s/m/l`、`RTMPose-t/s/m/l-256/l-384/x`、`RTMW-m/l-256/l-384/x`：内置在 `zajx_mocap_annotation/mcrec/rtm_catalog.py`（与远程清单合并，无需重新上传模型仓库），权重从 OpenMMLab 官方直链下载（校验大小 + SHA256，解包 `end2end.onnx` 到 `model/<bundle>.onnx`），同样在独立 bundle 中建 venv 并用 `rtm_pose_worker.py` 自检（自检固定 CPU 避免占显存）；首次安装任意 RTM 模型时会把 exe 内置的 `rtm-py312-win64.zip`（约 215 MB）解压到共享运行环境 `Lib/site-packages`（marker `.zajx_mocap_annotation_addon_rtm.json` 含 sha256，旧版 addon 自动重装），全程无需额外上传或手工装环境。
   - 卸载模型只删除对应 bundle 目录并清理其中路径（保留外部本地权重）；基础运行时在仍有模型依赖时禁止卸载。
 - 运行时/模型目录位于 exe 同级 `data/` 或项目根目录 `data/`（不纳入 Git）。失败/取消安装会清理 `.staging-*` 临时目录，不影响已有模型和基础运行时。
-- 运行时仓库固定 revision：`Maxjin/labelpaw-runtime-base@0b99360570b7cabafa3926a83af13087ba221e60`（`runtime_manifest.json`、`bundles_manifest.json`、`labelpaw-runtime-py312-torch271-cu128-win64.zip`，SHA256 `80905ee2...3ec73`）。模型 bundle 固定官方来源：`facebook/sapiens2-pose-1b@0f1e776c...`、`nv-community/LocateAnything-3B@db12a1fe...`、`Ultralytics/YOLO11@e29ec1d8...`（yolo11s.pt / yolo11s-pose.pt）、OpenMMLab 官方直链 RTMO/RTMPose/RTMW（SHA256 固定在 `rtm_catalog.py`）。修改清单/更新运行时后需要同步更新 `runtime_manager.py` 的 `RUNTIME_REVISION` 并重新打包 exe。
+- 运行时仓库固定 revision：`Maxjin/labelpaw-runtime-base@0b99360570b7cabafa3926a83af13087ba221e60`（`runtime_manifest.json`、`bundles_manifest.json`、`labelpaw-runtime-py312-torch271-cu128-win64.zip`，SHA256 `80905ee2...3ec73`）。外部 ModelScope 仓库 ID 与归档名保留历史命名以兼容既有下载链接，不属于本地应用标识。模型 bundle 固定官方来源：`facebook/sapiens2-pose-1b@0f1e776c...`、`nv-community/LocateAnything-3B@db12a1fe...`、`Ultralytics/YOLO11@e29ec1d8...`（yolo11s.pt / yolo11s-pose.pt）、OpenMMLab 官方直链 RTMO/RTMPose/RTMW（SHA256 固定在 `rtm_catalog.py`）。修改清单/更新运行时后需要同步更新 `runtime_manager.py` 的 `RUNTIME_REVISION` 并重新打包 exe。
 - 清单/锁文件备份见 `packaging/runtime-release/`（`runtime_manifest.json` 与 `bundles_manifest.json` 已包含 RTM 条目；运行组件 zip 由 `packaging/build_rtm_addon.py` 生成到 `packaging/vendor/rtm-py312-win64.zip`（gitignore 不入库）并随 exe 打包，未上传 ModelScope；基础运行时 zip 与模型权重不入库）。
 - YOLO：可直接安装官方 `Ultralytics/YOLO11` 的 YOLO11s 检测/姿态 bundle（各自独立 venv/缓存）；训练权重仍可在「模型配置」中点「最近训练」或「选择本地权重…」覆盖，覆盖不影响已安装 bundle。YOLO 仓库与权重不由本软件上传。
 
 ## 验证记录
 
-- 在 `label` 环境用 PyInstaller 6.22.2 构建成功，生成单文件 `dist/LabelPaw-MCRec.exe`（含 logo 图标、统一「模型配置」窗口、后台任务控制器、RTM GPU/CPU 组件、来源着色/复选显隐、Locate 粗标对话框、姿态/物体分组界面、显存保护与有数据帧跳转，274,500,922 字节，约 274 MB）。
+- 在 `label` 环境用 PyInstaller 6.22.2 构建成功，生成单文件 `dist/ZAJX-Mocap-Annotation.exe`（含 logo 图标、统一「模型配置」窗口、后台任务控制器、RTM GPU/CPU 组件、来源着色/复选显隐、Locate 粗标对话框、姿态/物体分组界面、显存保护与有数据帧跳转，274,500,922 字节，约 274 MB）。
 - 实机启动 exe 并传入 `D:\data\MCRec_261216172510`：验证分组 AI 工具条（姿态重标：Sapiens2/RTM/YOLO 姿态；物体粗标：LocateAnything 粗标…/YOLO 检测/查询）、来源着色与色块、`方案可见` 复选面板、`停止模型`、`单帧后释放显存`、点击打开可滚动「模型配置」弹窗（共享运行环境 + Sapiens2/Locate/YOLO11s/RTMO/RTMPose/RTMW 卡片，无 Python 环境字段）与点击「LocateAnything 粗标…」弹出的建议类别对话框（22 个可勾选类别 + 常用组合预设），均经 PrintWindow 截图检查；未改动用户 exe 同级 `data/`，`dist/runs` 项目文件在冒烟后恢复。
 - 真实 RTM 姿态安装与推理验证（独立 `build/rtm-gpu-test-data` 目录，复制共享运行环境，不触碰用户 `dist/data`）：`onnxruntime-gpu 1.22.0 + rtmlib 0.0.16` 组件 zip 215,200,995 字节，解压到共享运行环境后 `rtmo-s` 下载 36 MB + 校验 + 解压 + 建 venv + CPU 自检安装约 8.4 s；`onnxruntime-gpu` provider 列表包含 `CUDAExecutionProvider / TensorrtExecutionProvider / CPUExecutionProvider`，torch/lib 的 CUDA/cuDNN DLL 可被加载；通过 bundle venv 实测 CPU 推理（0.54s，检出 1 人）与 `CUDA_VISIBLE_DEVICES=-1` 模拟无 GPU 时 `--device cuda:0` 自动回退 CPU（ready 2.52s，检出 1 人）。真实帧 1714 cam 0：此前 `rtmo-s` 0.57s 返回 person 框 `[507.55, 172.25, 637.36, 396.52]`、`rtmpose-m` 0.14s 返回 17 关键点。注：测试期间本机训练进程占用约 14 GB 显存，为避免干扰未实际执行 CUDA EP 推理；显存保护预检会拒绝启动（空闲约 1.9 GB < 2.0 GB 阈值），建议训练结束后补一次 GPU 推理验证。
 - 官方 Ultralytics YOLO11s 权重真实下载校验并推理：`yolo11s.pt` 下载 0.67 s、加载 4.9 s、第 1714 帧 cam 0 推理 4.0 s 返回 person 检测；`yolo11s-pose.pt` 下载 0.53 s、加载 3.0 s、推理 2.94 s 返回 person 及 17 个关键点。
@@ -60,4 +60,4 @@ C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\mcrec.spe
   - `sapiens2-pose-1b` bundle 下载 5.66 GiB、校验、建 venv、加载 1B 自检通过约 167.6 秒；1B 推理对真实第 1240 帧 cam 0 的 2 人返回 17 点（单次请求约 62 秒，`max_batch=1` 防止 16 GB 显存溢出）；
   - `locateanything3b` bundle 下载 7.14 GiB、校验、建 venv、自检通过约 152.3 秒；加载后对真实第 1714 帧 cam 0 推理返回 `person` 框 `[487.68, 156.67, 639.36, 408.58]`（首次请求约 7.6 秒）。
 - 单元测试 69 项通过（运行时安装/回滚/校验失败清理/卸载隔离、RTM addon 解压/自检/同系列替换/本地权重保留、本地权重在 bundle 安装/卸载间保留、后台安装关闭弹窗继续运行并在重开后显示已安装、RTM 单帧与批量流程、来源颜色/可见性/回退显示/重标自动显示原始+新方案、Locate 建议对话框同步与窗口集成、姿态/物体分组、GPU 预检与 RTM provider/设备参数、窗口自动跳转、品牌图标可用等）。
-- 本 exe 不包含旧版 LabelPaw 单体主窗口与 TrainingPlatform 壳：本机 MonkeyQt 0.2.5 缺少它们依赖的 `MkMessageBox` 等组件，旧版主程序与完整打包仍需匹配版本的 MonkeyQt 环境。
+- 本 exe 不包含上游旧版 LabelPaw 单体主窗口与 TrainingPlatform 壳：本机 MonkeyQt 0.2.5 缺少它们依赖的 `MkMessageBox` 等组件，旧版主程序与完整打包仍需匹配版本的 MonkeyQt 环境。

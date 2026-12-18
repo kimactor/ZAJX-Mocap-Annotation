@@ -381,7 +381,7 @@ class Ui_MainWindow(object):
         return new_icon
 
     def setupUi(self, MainWindow):
-        MainWindow.setWindowTitle("LabelPaw - 基于SAM3的智能标注系统")
+        MainWindow.setWindowTitle("ZAJX Mocap Annotation - 基于SAM3的智能标注系统")
         MainWindow.resize(1280, 800)
 
         # ================= Top Nav buttons (will be placed in central layout) =================
@@ -758,7 +758,7 @@ class Ui_MainWindow(object):
         self.logoIcon.setFixedSize(28, 28)
         self.logoIcon.setAlignment(Qt.AlignCenter)
         
-        self.logoLabel = QLabel("LabelPaw")
+        self.logoLabel = QLabel("ZAJX Mocap Annotation")
         self.logoLabel.setObjectName("logoLabel")
         self.logoLabel.setFont(QFont("Microsoft YaHei", 11, QFont.Bold))
         

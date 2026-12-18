@@ -48,7 +48,7 @@ def main():
     ThemeEngine.enable_palette_theme(args.mode == "fast")
     ThemeEngine.set_theme("Elegant Light")
     results = {"mode": args.mode, "backend": app.platformName(), "scenarios": []}
-    with tempfile.TemporaryDirectory(prefix="labelpaw-theme-") as temp_dir:
+    with tempfile.TemporaryDirectory(prefix="zajx_mocap_annotation-theme-") as temp_dir:
         db = DatabaseManager(str(Path(temp_dir) / "benchmark.db"))
         with patch.object(mw, "DatabaseManager", return_value=db), \
              patch.object(mw.DashboardView, "refresh_data", lambda *a, **k: None), \

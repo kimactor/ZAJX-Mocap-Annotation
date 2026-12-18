@@ -606,7 +606,7 @@ class EnvironmentSelectorWidget(QWidget):
         if res.get("ultralytics_installed"):
             src = res.get("ultralytics_source", "")
             u_ver = res.get("ultralytics_version", "")
-            if "labelpaw" in src.lower() or "trainingplatform" in src.lower():
+            if "zajx_mocap_annotation" in src.lower() or "trainingplatform" in src.lower():
                 self.badge_ultra.update_style("info", f"Ultralytics {u_ver} (项目源码)")
             else:
                 self.badge_ultra.update_style("success", f"Ultralytics {u_ver} (环境包)")

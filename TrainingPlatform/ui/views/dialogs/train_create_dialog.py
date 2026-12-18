@@ -3173,7 +3173,7 @@ class TrainCreateDialog(QDialog):
     def _use_recent_mcrec_yaml(self):
         self._is_showing_sub_dialog = True
         try:
-            from labelpaw.mcrec.export_registry import recent_exports
+            from zajx_mocap_annotation.mcrec.export_registry import recent_exports
 
             is_pose = (self.task_type or "detect").lower() in ("pose", "keypoint", "kpt", "keypoints")
             target_task = "pose" if is_pose else "detect"

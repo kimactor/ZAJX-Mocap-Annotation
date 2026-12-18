@@ -219,7 +219,7 @@ class ModelSelectorDialog(QDialog):
         
         # Load SAM models from SAM_MODEL_MAP (dynamically scanned in sam_client)
         try:
-            from labelpaw.models.sam_client import SAM_MODEL_MAP
+            from zajx_mocap_annotation.models.sam_client import SAM_MODEL_MAP
             if SAM_MODEL_MAP:
                 sam_list = []
                 for key, info in SAM_MODEL_MAP.items():

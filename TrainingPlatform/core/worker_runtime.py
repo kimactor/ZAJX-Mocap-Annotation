@@ -191,7 +191,7 @@ class WorkerProcess:
         try:
             builtin = is_builtin_python(python_path)
             if builtin:
-                fd, self.output_path = tempfile.mkstemp(prefix="labelpaw_worker_", suffix=".log")
+                fd, self.output_path = tempfile.mkstemp(prefix="zajx_mocap_annotation_worker_", suffix=".log")
                 os.close(fd)
                 sink = open(self.output_path, "ab", buffering=0)
                 cmd = [python_path, mode, "--worker-output", self.output_path, *args]

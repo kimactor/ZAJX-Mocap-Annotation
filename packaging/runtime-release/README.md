@@ -1,6 +1,6 @@
-# LabelPaw 基础运行时（Windows x64 / CUDA 12.8）
+# ZAJX Mocap Annotation 基础运行时（Windows x64 / CUDA 12.8）
 
-本仓库只存放 LabelPaw MCRec 工作台所需的**基础 Python 运行环境**，不包含任何模型权重。模型权重直接从官方/大厂 ModelScope 仓库下载。
+本仓库只存放 ZAJX Mocap Annotation MCRec 工作台所需的**基础 Python 运行环境**，不包含任何模型权重。模型权重直接从官方/大厂 ModelScope 仓库下载。
 
 ## 文件
 
@@ -20,7 +20,9 @@
 
 ## 使用方式
 
-LabelPaw MCRec 客户端首次使用模型时自动从本仓库下载、校验 SHA256、解压到 `data/runtime-base/py312-torch271-cu128/`，之后所有模型 bundle 复用该只读运行时。每个模型有自己的 `venv`/缓存目录，卸载模型只删除自己的 bundle 目录，不影响基础运行时和其他模型。
+ZAJX Mocap Annotation 首次使用模型时自动从本仓库下载、校验 SHA256、解压到 `data/runtime-base/py312-torch271-cu128/`，之后所有模型 bundle 复用该只读运行时。每个模型有自己的 `venv`/缓存目录，卸载模型只删除自己的 bundle 目录，不影响基础运行时和其他模型。
+
+注意：为保持已有下载链接可用，托管在 ModelScope 的外部仓库 ID 与原运行时归档文件名保留历史的 `labelpaw` 命名，不属于本地应用标识。
 
 解压后自检：
 

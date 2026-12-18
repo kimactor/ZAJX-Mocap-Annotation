@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "runtime_id": "py312-torch271-cu128",
-  "display_name": "LabelPaw 基础运行时 (Windows x64 / Python 3.12 / torch 2.7.1+cu128)",
+  "display_name": "ZAJX Mocap Annotation 基础运行时 (Windows x64 / Python 3.12 / torch 2.7.1+cu128)",
   "archive": "labelpaw-runtime-py312-torch271-cu128-win64.zip",
   "archive_size": 3852692432,
   "archive_sha256": "80905ee2d6420cd2f32ecf7b345853c1866addb1833790d9a055ed7243c3ec73",

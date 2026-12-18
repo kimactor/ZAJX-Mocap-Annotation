@@ -156,7 +156,7 @@ class ImportDatasetDialog(QDialog):
 
     def browse_recent_mcrec(self):
         try:
-            from labelpaw.mcrec.export_registry import recent_exports
+            from zajx_mocap_annotation.mcrec.export_registry import recent_exports
             recent = recent_exports()
         except Exception as e:
             MkMessageBox.error(self, "读取失败", str(e))

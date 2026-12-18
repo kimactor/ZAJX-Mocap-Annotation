@@ -38,7 +38,7 @@ def run(output_dir):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     window = QWidget()
-    window.setWindowTitle("LabelPaw tooltip rendering check")
+    window.setWindowTitle("ZAJX Mocap Annotation tooltip rendering check")
     window.resize(600, 320)
     window.move(300, 300)
     first = QPushButton("Model action", window)
@@ -93,5 +93,5 @@ def run(output_dir):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output-dir", default=str(Path(tempfile.gettempdir()) / "labelpaw-tooltip-qa"))
+    parser.add_argument("--output-dir", default=str(Path(tempfile.gettempdir()) / "zajx_mocap_annotation-tooltip-qa"))
     print(json.dumps(run(parser.parse_args().output_dir), ensure_ascii=False, indent=2))

@@ -1,1 +1,0 @@
-# labelpaw.config subpackage

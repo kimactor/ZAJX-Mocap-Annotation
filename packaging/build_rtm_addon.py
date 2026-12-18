@@ -113,7 +113,7 @@ def _build_zip() -> tuple[int, str]:
 
 
 def _update_metadata(size: int, sha: str) -> None:
-    catalog_path = os.path.join(ROOT, "labelpaw", "mcrec", "rtm_catalog.py")
+    catalog_path = os.path.join(ROOT, "zajx_mocap_annotation", "mcrec", "rtm_catalog.py")
     if os.path.isfile(catalog_path):
         text = open(catalog_path, "r", encoding="utf-8").read()
         head, sep, tail = text.partition("RTM_ADDON = ")

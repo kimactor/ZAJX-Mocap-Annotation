@@ -1,7 +1,7 @@
 # ui/theme.py
 
 DARK_THEME = """
-/* LabelPaw Dark Mode Theme */
+/* ZAJX Mocap Annotation Dark Mode Theme */
 QMainWindow, QWidget {
     background-color: #020617;
     color: #F8FAFC;
@@ -440,7 +440,7 @@ QCheckBox::indicator:indeterminate, QListWidget::indicator:indeterminate {
 """
 
 LIGHT_THEME = """
-/* LabelPaw Light Mode Theme - Ultralytics Style */
+/* ZAJX Mocap Annotation Light Mode Theme - Ultralytics Style */
 QMainWindow, QWidget {
     background-color: #FFFFFF;
     color: #0F172A;
