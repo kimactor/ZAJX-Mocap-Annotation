@@ -996,6 +996,81 @@ class RuntimeManagerTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_custom_local_weights_survive_bundle_install_and_uninstall(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_root, _ = self._build_fixture(tmp)
+            server, port = self._start_server(serve_root)
+
+            def venv_factory(base_python, bundle_root, bundle_id):
+                vp = os.path.join(bundle_root, "venv", "Scripts", "python.exe")
+                os.makedirs(os.path.dirname(vp), exist_ok=True)
+                with open(vp, "w", encoding="utf-8") as f:
+                    f.write("fake")
+                return vp
+
+            try:
+                manager = RuntimeManager(
+                    data_dir=os.path.join(tmp, "data"),
+                    repo_id="Maxjin/labelpaw-runtime-base",
+                    revision="master",
+                    url_template=f"http://127.0.0.1:{port}/{{repo_id}}/{{revision}}/{{path}}",
+                    venv_factory=venv_factory,
+                    selftest_runner=lambda bid, root, py: None,
+                )
+                local_sap = os.path.join(tmp, "local_sapiens.safetensors")
+                local_det = os.path.join(tmp, "local_detect.pt")
+                local_pose = os.path.join(tmp, "local_pose.pt")
+                for path in (local_sap, local_det, local_pose):
+                    with open(path, "wb") as f:
+                        f.write(b"local-weights")
+                local_loc = os.path.join(tmp, "local_locate")
+                os.makedirs(local_loc, exist_ok=True)
+
+                manager.ensure_base_runtime()
+                settings = ModelSettings(
+                    sapiens2_checkpoint=local_sap,
+                    locateanything_model_dir=local_loc,
+                    yolo_detect_weights=local_det,
+                    yolo_pose_weights=local_pose,
+                )
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.sapiens2_checkpoint, local_sap)
+                self.assertEqual(settings.locateanything_model_dir, local_loc)
+                self.assertEqual(settings.yolo_detect_weights, local_det)
+                self.assertEqual(settings.yolo_pose_weights, local_pose)
+                self.assertEqual(settings.sapiens2_python, manager.base_python)
+                self.assertEqual(settings.locateanything_python, manager.base_python)
+                self.assertEqual(settings.yolo_python, manager.base_python)
+
+                manager.install_bundle("sapiens2-pose-1b")
+                manager.install_bundle("yolo11s-detect")
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.sapiens2_checkpoint, local_sap)
+                self.assertEqual(settings.sapiens2_python, manager.bundle_python("sapiens2-pose-1b"))
+                self.assertEqual(settings.yolo_detect_weights, local_det)
+                self.assertEqual(settings.yolo_pose_weights, local_pose)
+                self.assertEqual(settings.yolo_python, manager.bundle_python("yolo11s-detect"))
+                self.assertEqual(manager.custom_weight("sapiens2-pose-1b", settings), local_sap)
+                self.assertEqual(manager.custom_weight("yolo11s-detect", settings), local_det)
+
+                manager.uninstall_bundle("sapiens2-pose-1b")
+                manager.uninstall_bundle("yolo11s-detect")
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.sapiens2_checkpoint, local_sap)
+                self.assertEqual(settings.locateanything_model_dir, local_loc)
+                self.assertEqual(settings.yolo_detect_weights, local_det)
+                self.assertEqual(settings.yolo_pose_weights, local_pose)
+                self.assertEqual(settings.sapiens2_python, manager.base_python)
+                self.assertEqual(settings.locateanything_python, manager.base_python)
+                self.assertEqual(settings.yolo_python, manager.base_python)
+                self.assertEqual(manager.custom_weight("sapiens2-pose-1b", settings), local_sap)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 class DataNavigationTests(unittest.TestCase):
     def _make_empty_prefix_fixture(self, tmp: str) -> str:
@@ -1074,7 +1149,10 @@ class DataNavigationTests(unittest.TestCase):
                 self.assertIn("有数据", window.lblDataState.text())
                 self.assertTrue(window.btnFirstData.isEnabled())
                 self.assertTrue(window.btnNextData.isEnabled())
-                self.assertTrue(window.btnRuntime.isEnabled())
+                self.assertTrue(window.btnModelConfig.isEnabled())
+                self.assertFalse(hasattr(window, "btnRuntime"))
+                self.assertFalse(hasattr(window, "btnModelSettings"))
+                self.assertEqual(window.btnModelConfig.text(), "模型配置")
 
                 window.project.add_extra(KIND_OBJECT, 2, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="box", source="manual")
                 window._goto_next_data()
@@ -1700,44 +1778,101 @@ class ReviewWindowSmokeTests(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_model_settings_dialog_fields(self):
-        from labelpaw.mcrec.model_dialog import ModelSettingsDialog
+    def test_unified_model_config_dialog_local_weights_and_hidden_env(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_dialog import ModelConfigDialog
+        from labelpaw.mcrec.runtime_manager import RuntimeManager
 
-        settings = ModelSettings(
-            sapiens2_checkpoint="C:/models/sapiens.safetensors",
-            sapiens2_python="C:/envs/sapiens2/python.exe",
-            locateanything_model_dir="C:/models/LocateAnything3B",
-            locateanything_python="C:/envs/la/python.exe",
-            yolo_python="C:/envs/yolo/python.exe",
-            yolo_detect_weights="C:/weights/det_best.pt",
-            yolo_pose_weights="C:/weights/pose_best.pt",
-            yolo_conf=0.15,
-            device="cuda:1",
-            config_path="C:/runs/mcrec_models.json",
-        )
-        dialog = ModelSettingsDialog(settings)
-        try:
-            self.assertEqual(dialog.edit_sapiens_model.text(), settings.sapiens2_checkpoint)
-            self.assertEqual(dialog.edit_sapiens_python.text(), settings.sapiens2_python)
-            self.assertEqual(dialog.edit_locate_dir.text(), settings.locateanything_model_dir)
-            self.assertEqual(dialog.edit_locate_python.text(), settings.locateanything_python)
-            self.assertEqual(dialog.edit_yolo_python.text(), settings.yolo_python)
-            self.assertEqual(dialog.edit_yolo_detect.text(), settings.yolo_detect_weights)
-            self.assertEqual(dialog.edit_yolo_pose.text(), settings.yolo_pose_weights)
-            self.assertAlmostEqual(dialog.edit_yolo_conf.value(), 0.15)
-            self.assertEqual(dialog.edit_device.text(), "cuda:1")
-            dialog.edit_device.setText("cpu")
-            dialog.edit_yolo_conf.setValue(0.35)
-            result = dialog.settings()
-            self.assertEqual(result.device, "cpu")
-            self.assertAlmostEqual(result.yolo_conf, 0.35)
-            self.assertEqual(result.sapiens2_checkpoint, settings.sapiens2_checkpoint)
-            self.assertEqual(result.yolo_detect_weights, settings.yolo_detect_weights)
-            self.assertEqual(result.yolo_pose_weights, settings.yolo_pose_weights)
-            self.assertEqual(result.yolo_python, settings.yolo_python)
-            self.assertEqual(result.config_path, settings.config_path)
-        finally:
-            dialog.deleteLater()
+        with tempfile.TemporaryDirectory() as tmp:
+            local_sapiens = os.path.join(tmp, "local_sapiens.safetensors")
+            local_detect = os.path.join(tmp, "detect_best.pt")
+            local_pose = os.path.join(tmp, "pose_best.pt")
+            local_locate_dir = os.path.join(tmp, "LocateLocal")
+            for path in (local_sapiens, local_detect, local_pose):
+                with open(path, "wb") as f:
+                    f.write(b"weights")
+            os.makedirs(local_locate_dir, exist_ok=True)
+            manager = RuntimeManager(data_dir=os.path.join(tmp, "data"), revision="master")
+            settings = ModelSettings(
+                sapiens2_checkpoint="",
+                sapiens2_python="",
+                locateanything_model_dir="",
+                locateanything_python="",
+                yolo_python="",
+                yolo_detect_weights="",
+                yolo_pose_weights="",
+                yolo_conf=0.15,
+                device="cuda:1",
+                config_path=os.path.join(tmp, "mcrec_models.json"),
+            )
+            saved = []
+            dialog = ModelConfigDialog(
+                manager,
+                settings,
+                lambda s: saved.append((s.sapiens2_checkpoint, s.locateanything_model_dir, s.yolo_detect_weights, s.yolo_pose_weights)),
+            )
+            try:
+                # Environment fields are gone; no Python path controls are exposed.
+                self.assertEqual(dialog.windowTitle(), "模型配置")
+                self.assertFalse(hasattr(dialog, "edit_sapiens_python"))
+                self.assertFalse(hasattr(dialog, "edit_locate_python"))
+                self.assertFalse(hasattr(dialog, "edit_yolo_python"))
+                self.assertEqual(dialog.edit_device.text(), "cuda:1")
+                self.assertAlmostEqual(dialog.edit_yolo_conf.value(), 0.15)
+                self.assertEqual(set(dialog._bundle_widgets), {"sapiens2-pose-1b", "locateanything3b", "yolo11s-detect", "yolo11s-pose"})
+                for widgets in dialog._bundle_widgets.values():
+                    self.assertTrue(widgets["local_edit"].isReadOnly())
+                    self.assertEqual(widgets["status"].text(), "状态：未安装")
+
+                dialog._set_local_weight("sapiens2-pose-1b", local_sapiens)
+                dialog._set_local_weight("locateanything3b", local_locate_dir)
+                dialog._set_local_weight("yolo11s-detect", local_detect)
+                dialog._set_local_weight("yolo11s-pose", local_pose)
+                self.assertEqual(settings.sapiens2_checkpoint, local_sapiens)
+                self.assertEqual(settings.locateanything_model_dir, local_locate_dir)
+                self.assertEqual(settings.yolo_detect_weights, local_detect)
+                self.assertEqual(settings.yolo_pose_weights, local_pose)
+                self.assertTrue(saved)
+                self.assertIn("本地权重", dialog._bundle_widgets["sapiens2-pose-1b"]["status"].text())
+                self.assertEqual(dialog._bundle_widgets["yolo11s-pose"]["local_edit"].text(), local_pose)
+
+                # Before the shared runtime is installed, local weights are saved but
+                # Python stays unset (no environment UI needed).
+                self.assertEqual(settings.sapiens2_python, "")
+                self.assertEqual(settings.locateanything_python, "")
+                self.assertEqual(settings.yolo_python, "")
+                base_marker = os.path.join(manager.runtime_root, ".labelpaw_runtime.json")
+                os.makedirs(manager.runtime_root, exist_ok=True)
+                with open(manager.base_python, "w", encoding="utf-8") as f:
+                    f.write("fake")
+                with open(base_marker, "w", encoding="utf-8") as f:
+                    f.write("{}")
+                dialog.edit_device.setText("cpu")
+                dialog.edit_yolo_conf.setValue(0.35)
+                dialog._finalize_settings()
+                self.assertEqual(settings.device, "cpu")
+                self.assertAlmostEqual(settings.yolo_conf, 0.35)
+                self.assertEqual(settings.sapiens2_python, manager.base_python)
+                self.assertEqual(settings.locateanything_python, manager.base_python)
+                self.assertEqual(settings.yolo_python, manager.base_python)
+
+                # Clearing a local weight without an installed bundle removes it.
+                dialog._clear_local_weight("sapiens2-pose-1b")
+                self.assertEqual(settings.sapiens2_checkpoint, "")
+                self.assertEqual(settings.sapiens2_python, "")
+                self.assertEqual(dialog._bundle_widgets["sapiens2-pose-1b"]["local_edit"].text(), "")
+                self.assertEqual(settings.locateanything_model_dir, local_locate_dir)
+            finally:
+                dialog.deleteLater()
+
+    def test_branding_assets_available(self):
+        from labelpaw.mcrec.branding import app_icon, logo_pixmap, logo_path
+
+        self.assertTrue(os.path.isfile(logo_path(compact=True)))
+        self.assertFalse(app_icon().isNull())
+        pixmap = logo_pixmap(24)
+        self.assertFalse(pixmap.isNull())
+        self.assertLessEqual(max(pixmap.width(), pixmap.height()), 24)
 
     def test_model_service_echo_worker_and_provider_switch(self):
         from PySide6.QtCore import QProcessEnvironment

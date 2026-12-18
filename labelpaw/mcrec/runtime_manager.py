@@ -568,92 +568,156 @@ class RuntimeManager:
             }
         return result
 
-    def apply_installed_to_settings(self, settings):
-        """Update ModelSettings paths from installed bundles/base runtime."""
-        changed = False
-        # Clear paths that previously pointed into uninstalled bundles.
-        sap_dir = self.bundle_dir("sapiens2-pose-1b")
-        if not self.bundle_installed("sapiens2-pose-1b"):
-            for attr in ("sapiens2_checkpoint", "sapiens2_python"):
-                value = getattr(settings, attr, "")
-                if value and os.path.abspath(value).startswith(os.path.abspath(sap_dir) + os.sep):
-                    setattr(settings, attr, "")
-                    changed = True
-        if not self.bundle_installed("locateanything3b"):
-            loc_dir = self.bundle_dir("locateanything3b")
-            for attr in ("locateanything_model_dir", "locateanything_python"):
-                value = getattr(settings, attr, "")
-                if value and os.path.abspath(value).startswith(os.path.abspath(loc_dir) + os.sep):
-                    setattr(settings, attr, "")
-                    changed = True
-        # YOLO: each installed YOLO bundle is independent; use the newest per task.
-        yolo_bundles: list[tuple[str, str, dict]] = []
-        for bundle_id in self._known_bundle_ids():
-            if not self.bundle_installed(bundle_id):
-                continue
-            info = self.installed_info(bundle_id) or {}
-            provider = info.get("provider")
-            if provider in ("yolo_detect", "yolo_pose"):
-                yolo_bundles.append((str(info.get("installed_at") or ""), bundle_id, info))
-        yolo_bundles.sort(key=lambda item: item[0])
-        # Clear weights whose files no longer exist (uninstalled bundles).
-        for attr in ("yolo_detect_weights", "yolo_pose_weights"):
-            value = getattr(settings, attr, "")
-            if value and not os.path.isfile(value):
-                settings_abs = os.path.abspath(value)
-                if settings_abs.startswith(os.path.abspath(self.bundles_root) + os.sep):
-                    setattr(settings, attr, "")
-                    changed = True
-        for provider, attr, default_rel in (
-            ("yolo_detect", "yolo_detect_weights", "weights/yolo11s.pt"),
-            ("yolo_pose", "yolo_pose_weights", "weights/yolo11s-pose.pt"),
-        ):
-            candidates = [item for item in yolo_bundles if item[2].get("provider") == provider]
-            if not candidates:
-                continue
-            _, newest_id, newest_info = candidates[-1]
-            rel = default_rel
-            mapping = newest_info.get("settings_mapping") or {}
-            if mapping.get(attr):
-                rel = str(mapping[attr])
-            weight_path = self.bundle_file(newest_id, rel)
-            if os.path.isfile(weight_path) and getattr(settings, attr, "") != weight_path:
-                setattr(settings, attr, weight_path)
-                changed = True
-        if yolo_bundles:
-            _, active_id, _ = yolo_bundles[-1]
-            active_python = self.bundle_python(active_id)
-            if getattr(settings, "yolo_python", "") != active_python:
-                settings.yolo_python = active_python
-                changed = True
-        elif self.base_installed():
-            base_py = self.base_python
-            if not getattr(settings, "yolo_python", "") or not os.path.isfile(settings.yolo_python):
-                if settings.yolo_python != base_py:
-                    settings.yolo_python = base_py
-                    changed = True
+    @staticmethod
+    def _is_under(path: str, folder: str) -> bool:
+        if not path or not folder:
+            return False
+        try:
+            return os.path.commonpath([os.path.abspath(path), os.path.abspath(folder)]) == os.path.abspath(folder)
+        except ValueError:
+            return False
+
+    def _is_bundle_path(self, path: str) -> bool:
+        return self._is_under(path, self.bundles_root)
+
+    def _is_managed_python(self, path: str) -> bool:
+        return self._is_under(path, self.data_dir)
+
+    @staticmethod
+    def _is_valid_weight(path: str, want_dir: bool = False) -> bool:
+        if not path:
+            return False
+        return os.path.isdir(path) if want_dir else os.path.isfile(path)
+
+    def bundle_primary_weight(self, bundle_id: str) -> str:
+        if bundle_id == "sapiens2-pose-1b":
+            return self.bundle_file(bundle_id, "weights/sapiens2_1b_pose.safetensors")
+        if bundle_id == "locateanything3b":
+            return self.bundle_file(bundle_id, "model")
+        if bundle_id == "yolo11s-detect":
+            return self.bundle_file(bundle_id, "weights/yolo11s.pt")
+        if bundle_id == "yolo11s-pose":
+            return self.bundle_file(bundle_id, "weights/yolo11s-pose.pt")
+        info = self.installed_info(bundle_id) or {}
+        for key in ("yolo_detect_weights", "yolo_pose_weights"):
+            rel = (info.get("settings_mapping") or {}).get(key)
+            if rel:
+                return self.bundle_file(bundle_id, str(rel))
+        return ""
+
+    def custom_weight(self, bundle_id: str, settings) -> str:
+        """Return the user's local weight override for a model bundle, if any."""
+        if bundle_id == "sapiens2-pose-1b":
+            attr, want_dir = "sapiens2_checkpoint", False
+        elif bundle_id == "locateanything3b":
+            attr, want_dir = "locateanything_model_dir", True
+        elif bundle_id == "yolo11s-detect":
+            attr, want_dir = "yolo_detect_weights", False
+        elif bundle_id == "yolo11s-pose":
+            attr, want_dir = "yolo_pose_weights", False
         else:
-            if getattr(settings, "yolo_python", "") and os.path.abspath(settings.yolo_python).startswith(os.path.abspath(os.path.dirname(self.runtime_root)) + os.sep):
-                settings.yolo_python = ""
+            return ""
+        value = str(getattr(settings, attr, "") or "").strip()
+        if value and not self._is_bundle_path(value) and self._is_valid_weight(value, want_dir):
+            return value
+        return ""
+
+    def _resolve_model_python(self, settings, attr: str, bundle_id: str, weight_attr: str) -> bool:
+        current = str(getattr(settings, attr, "") or "").strip()
+        weight = str(getattr(settings, weight_attr, "") or "").strip()
+        if self.bundle_installed(bundle_id) and os.path.isfile(self.bundle_python(bundle_id)):
+            target = self.bundle_python(bundle_id)
+        elif not weight:
+            target = ""
+        elif self.base_installed():
+            target = self.base_python
+        elif self._is_managed_python(current):
+            target = ""
+        elif current and os.path.isfile(current):
+            # Legacy external environment: keep only while base runtime is absent.
+            target = current
+        else:
+            target = ""
+        if current != target:
+            setattr(settings, attr, target)
+            return True
+        return False
+
+    def apply_installed_to_settings(self, settings):
+        """Update ModelSettings paths from installed bundles/base runtime.
+
+        Local weight overrides (existing files outside the bundle store) are
+        preserved; Python environments are resolved automatically and never need
+        to be configured by the user. Uninstalling a bundle clears only paths
+        that pointed into the bundle store.
+        """
+        changed = False
+
+        def set_value(attr: str, value: str) -> None:
+            nonlocal changed
+            value = "" if value is None else str(value)
+            if getattr(settings, attr, "") != value:
+                setattr(settings, attr, value)
                 changed = True
-        if self.bundle_installed("sapiens2-pose-1b"):
-            values = {
-                "sapiens2_checkpoint": self.bundle_file("sapiens2-pose-1b", "weights/sapiens2_1b_pose.safetensors"),
-                "sapiens2_python": self.bundle_python("sapiens2-pose-1b"),
-            }
-            for attr, value in values.items():
-                if getattr(settings, attr, "") != value:
-                    setattr(settings, attr, value)
-                    changed = True
-        if self.bundle_installed("locateanything3b"):
-            values = {
-                "locateanything_model_dir": self.bundle_file("locateanything3b", "model"),
-                "locateanything_python": self.bundle_python("locateanything3b"),
-            }
-            for attr, value in values.items():
-                if getattr(settings, attr, "") != value:
-                    setattr(settings, attr, value)
-                    changed = True
+
+        # Sapiens2 Pose 1B
+        sap_id = "sapiens2-pose-1b"
+        sap_cur = str(getattr(settings, "sapiens2_checkpoint", "") or "").strip()
+        if self.bundle_installed(sap_id):
+            if self._is_bundle_path(sap_cur) or not self._is_valid_weight(sap_cur):
+                set_value("sapiens2_checkpoint", self.bundle_primary_weight(sap_id))
+        elif sap_cur and (self._is_bundle_path(sap_cur) or not self._is_valid_weight(sap_cur)):
+            set_value("sapiens2_checkpoint", "")
+        if self._resolve_model_python(settings, "sapiens2_python", sap_id, "sapiens2_checkpoint"):
+            changed = True
+
+        # LocateAnything3B
+        loc_id = "locateanything3b"
+        loc_cur = str(getattr(settings, "locateanything_model_dir", "") or "").strip()
+        if self.bundle_installed(loc_id):
+            if self._is_bundle_path(loc_cur) or not self._is_valid_weight(loc_cur, want_dir=True):
+                set_value("locateanything_model_dir", self.bundle_primary_weight(loc_id))
+        elif loc_cur and (self._is_bundle_path(loc_cur) or not self._is_valid_weight(loc_cur, want_dir=True)):
+            set_value("locateanything_model_dir", "")
+        if self._resolve_model_python(settings, "locateanything_python", loc_id, "locateanything_model_dir"):
+            changed = True
+
+        # YOLO: each task has at most one official bundle; newest installed wins.
+        yolo_bundles: list[tuple[str, str, str]] = []
+        for bid in CATALOG_BUNDLE_IDS:
+            if not bid.startswith("yolo") or not self.bundle_installed(bid):
+                continue
+            info = self.installed_info(bid) or {}
+            provider = str(info.get("provider") or "")
+            if provider in ("yolo_detect", "yolo_pose"):
+                yolo_bundles.append((str(info.get("installed_at") or ""), bid, provider))
+        yolo_bundles.sort(key=lambda item: item[0])
+        for bundle_id, provider in (("yolo11s-detect", "yolo_detect"), ("yolo11s-pose", "yolo_pose")):
+            attr = "yolo_detect_weights" if provider == "yolo_detect" else "yolo_pose_weights"
+            cur = str(getattr(settings, attr, "") or "").strip()
+            candidates = [item for item in yolo_bundles if item[2] == provider]
+            if candidates:
+                _, active_id, _ = candidates[-1]
+                target_weight = self.bundle_primary_weight(active_id)
+                if self._is_bundle_path(cur) or not self._is_valid_weight(cur):
+                    set_value(attr, target_weight)
+            elif cur and (self._is_bundle_path(cur) or not self._is_valid_weight(cur)):
+                set_value(attr, "")
+
+        yolo_current = str(getattr(settings, "yolo_python", "") or "").strip()
+        if yolo_bundles:
+            _, active_yolo_id, _ = yolo_bundles[-1]
+            target_python = self.bundle_python(active_yolo_id)
+        elif self.base_installed():
+            target_python = self.base_python
+        elif self._is_managed_python(yolo_current):
+            target_python = ""
+        elif yolo_current and os.path.isfile(yolo_current):
+            target_python = yolo_current
+        else:
+            target_python = ""
+        if yolo_current != target_python:
+            set_value("yolo_python", target_python)
         return changed
 
 

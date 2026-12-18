@@ -133,12 +133,12 @@ class BatchPrelabelDialog(QDialog):
         self.chk_yolo_detect.setChecked(bool(yolo_detect_available))
         if not yolo_detect_available:
             self.chk_yolo_detect.setEnabled(False)
-            self.chk_yolo_detect.setToolTip("请先在“模型设置”中配置 YOLO 检测权重和 Python 环境")
+            self.chk_yolo_detect.setToolTip("请先在“模型配置”中下载安装 YOLO 检测模型，或选择本地权重")
         self.chk_yolo_pose = QCheckBox("YOLO 姿态")
         self.chk_yolo_pose.setChecked(bool(yolo_pose_available))
         if not yolo_pose_available:
             self.chk_yolo_pose.setEnabled(False)
-            self.chk_yolo_pose.setToolTip("请先在“模型设置”中配置 YOLO 姿态权重和 Python 环境")
+            self.chk_yolo_pose.setToolTip("请先在“模型配置”中下载安装 YOLO 姿态模型，或选择本地权重")
         yolo_row.addWidget(self.chk_yolo_detect)
         yolo_row.addWidget(self.chk_yolo_pose)
         yolo_row.addStretch(1)

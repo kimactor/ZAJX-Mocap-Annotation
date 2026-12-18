@@ -16,6 +16,12 @@ for name in sorted(os.listdir(providers_dir)):
     if name.endswith(".py"):
         datas.append((os.path.join(providers_dir, name), os.path.join("labelpaw", "mcrec", "providers")))
 
+assets_dir = os.path.join(ROOT, "assets")
+for name in ("logo.png", "logo-64.png", "logo.ico"):
+    asset = os.path.join(assets_dir, name)
+    if os.path.isfile(asset):
+        datas.append((asset, "assets"))
+
 a = Analysis(
     [os.path.join(ROOT, "packaging", "mcrec_launcher.py")],
     pathex=[ROOT],
@@ -41,6 +47,7 @@ exe = EXE(
     a.datas,
     [],
     name="LabelPaw-MCRec",
+    icon=os.path.join(ROOT, "assets", "logo.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

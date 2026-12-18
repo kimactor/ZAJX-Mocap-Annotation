@@ -10,7 +10,8 @@
 - **DTW 平台 v1**：动作片段管理、骨架序列 JSON 导出、模板构建、留一评估/混淆矩阵、拒识阈值、模型包保存与加载模型包测试当前片段。
 - **基础运行时与模型下载**：`Maxjin/labelpaw-runtime-base@0b993605`（基础运行时环境 zip 3.59 GiB + 清单）已上传 ModelScope；模型管理器从 `facebook/sapiens2-pose-1b`、`nv-community/LocateAnything-3B`、`Ultralytics/YOLO11`（yolo11s 检测/姿态）下载权重，bundle 独立 venv/缓存/事务安装/自检/卸载；真实下载安装与 1B/Locate/YOLO 推理已验证（基础 156s，Sapiens2-1B 167.6s + 29s 加载 + 2 人推理 62.2s；Locate 152.3s + 21s 加载 + 7.6s 请求；YOLO11s 检测/姿态秒级下载并推理成功）。只保留 Sapiens2 1B，0.4B/0.8B 已移除。
 - **有数据帧跳转**：任一相机判定，新项目自动跳到第一个有数据帧并切到有数据的相机；新增首个/上一/下一有数据按钮、Home/Shift+Right 快捷键、当前帧有数据状态显示。
-- **单文件 exe**：`dist/LabelPaw-MCRec.exe`（约 59 MB，PyInstaller）包含上述 MCRec 功能，实机启动与自动跳转通过。
+- **单文件 exe**：`dist/LabelPaw-MCRec.exe`（约 59 MB，PyInstaller）包含上述 MCRec 功能、LabelPaw logo 窗口/exe 图标，实机启动与自动跳转通过。
+- **统一「模型配置」弹窗**：原「模型下载」与「模型设置」合并为单个「模型配置」按钮；页面保留共享运行环境 + 4 个模型卡片（下载并安装/卸载），并增加每模型本地权重选择与 YOLO「最近训练」/「清除本地」；Python 环境/venv 不再向用户显示。本地权重在模型安装/卸载时保留；环境自动解析（bundle venv > 共享基础运行时），本地权重无运行环境时提示安装共享运行环境。
 
 ## P1 优先（收尾与交付）
 
@@ -19,8 +20,8 @@
    - 若需要单个 exe 同时包含旧版标注器，还需解决旧版对 torch/PIL/ultralytics 的运行依赖。
 2. **在打包后的 exe 中实际点击验证运行时/模型下载**
    - 核心管理器已用真实 ModelScope 数据验证，但 exe 内通过对话框点击完成下载→自检→自动填入设置→单帧预标注仍建议实机走一遍（UI 使用同一代码路径）。
-3. **自定义/训练后 YOLO 权重的 bundle 注册（可选）**
-   - 当前官方 YOLO11s 检测/姿态可一键安装；自训练 best.pt 仍通过「模型设置 → 最近训练/浏览」覆盖，不生成独立 bundle。若需多权重并行管理再增加“注册本地权重 bundle”。
+3. **自定义/训练后 YOLO 权重**
+   - 当前官方 YOLO11s 检测/姿态可一键安装；自训练 best.pt 在「模型配置」中用「最近训练」或「选择本地权重…」覆盖，不生成独立 bundle（“清除本地”可恢复在线权重）。若需多权重并行 profile 管理再增加“注册本地权重 bundle”。
 
 ## P2 第二阶段 / 规模化
 

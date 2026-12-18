@@ -32,7 +32,7 @@ def _load_runtime(args) -> dict:
     if actual_task != args.task:
         raise ValueError(
             f"YOLO 权重任务类型不匹配: 权重是 {actual_task or '未知'}，配置为 {args.task}。"
-            "请在模型设置中把检测权重和姿态权重放到对应位置。"
+            "请在“模型配置”中为 YOLO 选择本地权重，或下载安装官方 YOLO 模型。"
         )
     names = {int(k): str(v) for k, v in (getattr(model, "names", {}) or {}).items()}
     load_seconds = round(time.time() - started, 2)

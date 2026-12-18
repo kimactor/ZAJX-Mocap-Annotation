@@ -40,13 +40,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .branding import app_icon, logo_pixmap
 from .batch_dialog import BatchPrelabelDialog
 from .batch_job import BatchPrelabelJob
 from .canvas import FrameCanvas
 from .dtw_dialog import DtwDialog
 from .export_registry import record_export
 from .export_yolo import ExportResult, export_yolo_dataset
-from .model_dialog import ModelSettingsDialog
 from .navigation import (
     camera_has_data,
     extras_for_frame,
@@ -66,7 +66,7 @@ from .prelabel import (
 )
 from .providers.model_config import load_model_settings, save_model_settings
 from .providers.process_client import ModelService
-from .runtime_dialog import RuntimeManagerDialog
+from .runtime_dialog import ModelConfigDialog
 from .runtime_manager import RuntimeManager, default_data_dir
 from .project import (
     KIND_OBJECT,
@@ -206,6 +206,9 @@ class McrecReviewWindow(QMainWindow):
         self.runtime_manager = RuntimeManager(default_data_dir())
 
         self.setWindowTitle("MCRec 多视角校对")
+        icon = app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
         self.resize(1440, 900)
         self._build_ui()
         self._connect_signals()
@@ -229,15 +232,20 @@ class McrecReviewWindow(QMainWindow):
         # Row 1: session
         row1 = QHBoxLayout()
         row1.setSpacing(8)
+        self.lblLogo = QLabel()
+        header_pixmap = logo_pixmap(24)
+        if not header_pixmap.isNull():
+            self.lblLogo.setPixmap(header_pixmap)
+            self.lblLogo.setFixedSize(24, 24)
+            self.lblLogo.setToolTip("LabelPaw")
+            row1.addWidget(self.lblLogo)
         self.btnOpen = QPushButton("打开 MCRec 会话")
         self.btnOpen.setToolTip("选择包含 recording_meta.json 的 MCRec_* 录制目录（只读）")
         self.lblSession = QLabel("未打开会话")
         self.lblSession.setObjectName("mcrecTitle")
         self.lblSession.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.btnRuntime = QPushButton("模型下载")
-        self.btnRuntime.setToolTip("从 ModelScope 下载/安装基础运行时和模型 bundle（Sapiens2 1B、LocateAnything3B），自检通过后自动填入模型设置")
-        self.btnModelSettings = QPushButton("模型设置")
-        self.btnModelSettings.setToolTip("配置 Sapiens2 / LocateAnything3B 的模型路径和外部 Python 环境")
+        self.btnModelConfig = QPushButton("模型配置")
+        self.btnModelConfig.setToolTip("下载/安装/卸载模型，或为每个模型选择本地权重（运行环境自动管理，无需手动配置）")
         self.btnExportDetect = QPushButton("导出 YOLO 检测")
         self.btnExportDetect.setToolTip("把已确认的物体框导出为 YOLO 检测数据集（只含“已确认”，不含待确认/已弃用）")
         self.btnExportPose = QPushButton("导出 YOLO 姿态")
@@ -251,8 +259,7 @@ class McrecReviewWindow(QMainWindow):
         self.lblSave.setToolTip("人工校对结果保存在独立项目文件中，不写回录制目录")
         row1.addWidget(self.btnOpen)
         row1.addWidget(self.lblSession, 1)
-        row1.addWidget(self.btnRuntime)
-        row1.addWidget(self.btnModelSettings)
+        row1.addWidget(self.btnModelConfig)
         row1.addWidget(self.btnExportDetect)
         row1.addWidget(self.btnExportPose)
         row1.addWidget(self.btnDtw)
@@ -355,7 +362,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnYolo = QToolButton()
         self.btnYolo.setText("YOLO 预标注 ▾")
         self.btnYolo.setPopupMode(QToolButton.InstantPopup)
-        self.btnYolo.setToolTip("使用模型设置中的 YOLO 检测/姿态权重预标注当前帧当前相机；结果作为待确认建议加入")
+        self.btnYolo.setToolTip("使用模型配置中的 YOLO 检测/姿态权重预标注当前帧当前相机；结果作为待确认建议加入")
         yolo_menu = QMenu(self.btnYolo)
         self.actYoloDetect = yolo_menu.addAction("YOLO 检测本帧")
         self.actYoloPose = yolo_menu.addAction("YOLO 姿态本帧")
@@ -488,11 +495,10 @@ class McrecReviewWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.btnOpen.clicked.connect(self._choose_session)
-        self.btnRuntime.clicked.connect(self._open_runtime_manager)
+        self.btnModelConfig.clicked.connect(self._open_model_config)
         self.btnFirstData.clicked.connect(self._goto_first_data)
         self.btnPrevData.clicked.connect(self._goto_prev_data)
         self.btnNextData.clicked.connect(self._goto_next_data)
-        self.btnModelSettings.clicked.connect(self._open_model_settings)
         self.btnExportDetect.clicked.connect(lambda: self._export_yolo("detect"))
         self.btnExportPose.clicked.connect(lambda: self._export_yolo("pose"))
         self.btnDtw.clicked.connect(self._open_dtw_dialog)
@@ -1288,8 +1294,7 @@ class McrecReviewWindow(QMainWindow):
         item = self._item_by_id(self.selected_id)
         self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
         self.editQuery.setEnabled(can_ai)
-        self.btnRuntime.setEnabled(not self._ai_busy and not export_running)
-        self.btnModelSettings.setEnabled(not self._ai_busy and not export_running)
+        self.btnModelConfig.setEnabled(not self._ai_busy and not export_running)
 
     def _set_ai_busy(self, busy: bool) -> None:
         self._ai_busy = bool(busy)
@@ -1452,11 +1457,11 @@ class McrecReviewWindow(QMainWindow):
     def _on_model_status(self, text: str) -> None:
         self.lblStatus.setText(text)
 
-    def _open_runtime_manager(self) -> None:
+    def _open_model_config(self) -> None:
         if self._ai_busy or self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
             return
         self.runtime_manager.device = (self.model_settings.device or "cuda:0").strip() or "cuda:0"
-        dialog = RuntimeManagerDialog(
+        dialog = ModelConfigDialog(
             self.runtime_manager,
             self.model_settings,
             self._apply_runtime_settings,
@@ -1471,29 +1476,14 @@ class McrecReviewWindow(QMainWindow):
         if self.model_service is not None:
             self.model_service.stop(silent=True)
         self.model_settings = settings
+        self.runtime_manager.device = (settings.device or "cuda:0").strip() or "cuda:0"
         try:
             save_model_settings(settings)
         except OSError as exc:
             QMessageBox.warning(self, "保存模型配置失败", str(exc))
             return
         self._refresh_action_buttons()
-        self.lblStatus.setText("运行时/模型配置已更新并保存到 runs/mcrec_models.json")
-
-    def _open_model_settings(self) -> None:
-        if self._ai_busy:
-            return
-        dialog = ModelSettingsDialog(self.model_settings, self)
-        if dialog.exec() != QDialog.Accepted:
-            return
-        new_settings = dialog.settings()
-        try:
-            path = save_model_settings(new_settings)
-        except OSError as exc:
-            QMessageBox.warning(self, "保存失败", f"无法保存模型设置: {exc}")
-            return
-        self.model_settings = new_settings
-        self.model_service.stop()
-        self.lblStatus.setText(f"模型设置已保存: {path}")
+        self.lblStatus.setText("模型配置已更新并保存到 runs/mcrec_models.json")
 
     def _parse_locate_categories(self, raw: str) -> list[str]:
         return categories_from_text(raw)
