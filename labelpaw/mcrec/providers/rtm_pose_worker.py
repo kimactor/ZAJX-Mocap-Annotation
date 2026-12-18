@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
-"""CPU ONNX worker for RTMO / RTMPose / RTMW pose models.
+"""GPU-first (CPU fallback) ONNX worker for RTMO / RTMPose / RTMW pose models.
 
-Runs with onnxruntime + rtmlib installed in the shared runtime addon; never
-allocates GPU memory so it cannot disturb a concurrent training job.
+Uses onnxruntime-gpu + rtmlib from the shared runtime addon. Requests CUDA
+when the configured device is cuda:* and CUDA is usable, otherwise falls back
+to CPU. The model process is stopped after single-frame/batch runs to release
+VRAM; the app checks free VRAM before starting.
 
 Requests:
   RTMO:   {"id": "...", "image_path": "..."}
@@ -15,6 +17,7 @@ Keypoints are COCO-17 ``[x, y, score]`` entries.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import time
 
@@ -25,6 +28,7 @@ from worker_common import run_jsonl_worker
 
 PROVIDER = "rtm"
 COCO17_COUNT = 17
+_DLL_DIR_HANDLES = []
 
 
 def _input_size_from_session(tool, default: tuple[int, int]) -> tuple[int, int]:
@@ -39,6 +43,50 @@ def _input_size_from_session(tool, default: tuple[int, int]) -> tuple[int, int]:
     return default
 
 
+def _prepare_dll_paths() -> None:
+    """Expose CUDA/cuDNN DLLs bundled with the shared runtime's torch package."""
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        spec = None
+    if spec is None or not spec.origin:
+        return
+    torch_lib = os.path.join(os.path.dirname(spec.origin), "lib")
+    if not os.path.isdir(torch_lib):
+        return
+    if os.name == "nt":
+        os.environ["PATH"] = torch_lib + os.pathsep + os.environ.get("PATH", "")
+        try:
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(torch_lib))
+        except (OSError, AttributeError):
+            pass
+
+
+def _build_tool(provider: str, model_path: str, device: str):
+    default_size = (640, 640) if provider == "rtmo" else (192, 256)
+    if provider == "rtmo":
+        from rtmlib import RTMO
+
+        tool = RTMO(
+            onnx_model=model_path,
+            model_input_size=default_size,
+            backend="onnxruntime",
+            device=device,
+        )
+    else:
+        from rtmlib import RTMPose
+
+        tool = RTMPose(
+            onnx_model=model_path,
+            model_input_size=default_size,
+            backend="onnxruntime",
+            device=device,
+        )
+    input_size = _input_size_from_session(tool, default_size)
+    tool.model_input_size = input_size
+    return tool, input_size
+
+
 def _load_runtime(args) -> dict:
     provider = str(args.provider).strip().lower()
     if provider not in ("rtmo", "rtmpose", "rtmw"):
@@ -46,41 +94,54 @@ def _load_runtime(args) -> dict:
     model_path = os.path.abspath(args.model)
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"RTM pose ONNX model not found: {model_path}")
+    _prepare_dll_paths()
+    requested_device = str(args.device or "cuda:0").strip() or "cuda:0"
+    if requested_device.lower() == "cuda":
+        requested_device = "cuda:0"
+    actual_device = "cpu"
+    fallback_reason = ""
     started = time.time()
-    if provider == "rtmo":
-        from rtmlib import RTMO
+    if requested_device.lower().startswith("cuda"):
+        try:
+            import onnxruntime as ort
 
-        tool = RTMO(
-            onnx_model=model_path,
-            model_input_size=(640, 640),
-            backend="onnxruntime",
-            device="cpu",
-        )
-        input_size = _input_size_from_session(tool, (640, 640))
-        tool.model_input_size = input_size
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                raise RuntimeError("CUDAExecutionProvider not available")
+            tool, input_size = _build_tool(provider, model_path, requested_device)
+            active_providers = []
+            try:
+                active_providers = list(tool.session.get_providers())
+            except Exception:
+                pass
+            if not any(str(name).startswith("CUDAExecutionProvider") for name in active_providers):
+                raise RuntimeError("CUDAExecutionProvider was not activated")
+            actual_device = requested_device
+        except Exception as exc:
+            message = str(exc)
+            if "out of memory" in message.lower():
+                raise RuntimeError(f"CUDA out of memory while loading RTM model: {message}") from exc
+            fallback_reason = f"{type(exc).__name__}: {message}"
+            tool, input_size = _build_tool(provider, model_path, "cpu")
+            actual_device = "cpu"
     else:
-        from rtmlib import RTMPose
-
-        tool = RTMPose(
-            onnx_model=model_path,
-            model_input_size=(192, 256),
-            backend="onnxruntime",
-            device="cpu",
-        )
-        input_size = _input_size_from_session(tool, (192, 256))
-        tool.model_input_size = input_size
+        tool, input_size = _build_tool(provider, model_path, "cpu")
+        actual_device = "cpu"
     load_seconds = round(time.time() - started, 2)
+    info = {
+        "provider": provider,
+        "model": model_path,
+        "device": actual_device,
+        "requested_device": requested_device,
+        "input_size": list(input_size),
+        "load_seconds": load_seconds,
+    }
+    if fallback_reason:
+        info["cuda_fallback_reason"] = fallback_reason[:300]
     return {
         "provider": provider,
         "tool": tool,
         "input_size": input_size,
-        "info": {
-            "provider": provider,
-            "model": model_path,
-            "device": "cpu",
-            "input_size": list(input_size),
-            "load_seconds": load_seconds,
-        },
+        "info": info,
     }
 
 

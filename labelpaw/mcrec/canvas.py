@@ -320,7 +320,7 @@ class FrameCanvas(QWidget):
             painter.drawRect(QRectF(p.x() - half, p.y() - half, half * 2, half * 2))
 
     def _draw_raw_ghost(self, painter: QPainter, item: ReviewItem) -> None:
-        """Draw the raw MCIS keypoints faintly when the current pose was overridden."""
+        """Draw the original MCIS keypoints (blue dashed) when current pose was overridden."""
         raw_points = item.raw_keypoints or []
         schema = self._schema
         points: dict[int, QPointF] = {}
@@ -335,20 +335,21 @@ class FrameCanvas(QWidget):
                 continue
             points[index] = self._to_view(x, y)
         ghost_color = QColor(source_color_hex("mcrec", "skeleton"))
-        ghost_color.setAlpha(210)
-        bone_pen = QPen(ghost_color, 1.3, Qt.DashLine)
+        ghost_color.setAlpha(235)
+        bone_pen = QPen(ghost_color, 1.8, Qt.DashLine)
+        bone_pen.setCapStyle(Qt.RoundCap)
         painter.setPen(bone_pen)
         painter.setBrush(Qt.NoBrush)
         if schema:
             for a, b in schema.edges:
                 if a in points and b in points:
                     painter.drawLine(points[a], points[b])
-        painter.setPen(QPen(ghost_color, 1.2))
         point_fill = QColor(ghost_color)
-        point_fill.setAlpha(140)
+        point_fill.setAlpha(210)
+        painter.setPen(QPen(QColor(15, 23, 42, 220), 1.2))
         painter.setBrush(QBrush(point_fill))
         for point in points.values():
-            painter.drawEllipse(point, 2.6, 2.6)
+            painter.drawEllipse(point, 3.3, 3.3)
 
     def _draw_skeleton(self, painter: QPainter, item: ReviewItem, selected: bool, color: QColor) -> None:
         keypoints = item.keypoints or []

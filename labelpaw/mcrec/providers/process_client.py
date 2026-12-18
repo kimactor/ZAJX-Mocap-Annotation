@@ -118,7 +118,8 @@ class ModelService(QObject):
             env.insert("PYTHONIOENCODING", "utf-8")
             env.insert("PYTHONUTF8", "1")
             _apply_bundle_cache_env(env, python)
-            args = ["-u", script, "--provider", provider, "--model", model, "--device", "cpu"]
+            device = (settings.device or "cuda:0").strip() or "cuda:0"
+            args = ["-u", script, "--provider", provider, "--model", model, "--device", device]
             return python, args, env
         elif provider in ("yolo_detect", "yolo_pose"):
             python = settings.yolo_python.strip()

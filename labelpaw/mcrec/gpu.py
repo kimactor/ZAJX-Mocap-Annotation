@@ -13,12 +13,18 @@ PROVIDER_VRAM_REQUIREMENT_MB = {
     "locateanything": 7200,
     "yolo_detect": 900,
     "yolo_pose": 900,
+    "rtmo": 2048,
+    "rtmpose": 2048,
+    "rtmw": 2560,
 }
 PROVIDER_LABELS = {
     "sapiens2": "Sapiens2 Pose 1B",
     "locateanything": "LocateAnything3B",
     "yolo_detect": "YOLO 检测",
     "yolo_pose": "YOLO 姿态",
+    "rtmo": "RTMO 姿态",
+    "rtmpose": "RTMPose 姿态",
+    "rtmw": "RTMW 姿态",
 }
 
 
@@ -88,5 +94,23 @@ def check_vram_before_load(device: str, provider: str, required_mb: Optional[int
     return (
         f"当前 GPU 空闲显存约 {free / 1024:.1f} GB，低于 {label} 所需的安全余量约 {need / 1024:.1f} GB。\n"
         "为避免占用显存影响正在进行的训练/其他 GPU 任务，本次未启动该模型。\n"
-        "可先释放显存或等待训练结束后重试；也可改用 CPU 运行的 RTMO / RTMPose / RTMW 姿态模型（不占显存）。"
+        "可先释放显存或等待训练结束后重试；也可把“推理设备”改成 cpu（RTM 姿态模型支持 CPU 运行，不占显存）。"
+    )
+
+
+def check_vram_for_providers(device: str, providers: list[str]) -> str:
+    """Batch preflight: ensure free VRAM covers the most demanding selected GPU model."""
+    relevant = [p for p in providers if p in PROVIDER_VRAM_REQUIREMENT_MB]
+    if not relevant or _device_index(device) is None:
+        return ""
+    need_provider = max(relevant, key=lambda p: PROVIDER_VRAM_REQUIREMENT_MB[p])
+    need = PROVIDER_VRAM_REQUIREMENT_MB[need_provider]
+    free = query_free_vram_mb(device)
+    if free is None or free >= need:
+        return ""
+    labels = " / ".join(PROVIDER_LABELS.get(p, p) for p in dict.fromkeys(relevant))
+    return (
+        f"当前 GPU 空闲显存约 {free / 1024:.1f} GB，低于本次批量预标注所需的安全余量约 {need / 1024:.1f} GB"
+        f"（{labels}）。\n为避免占用显存影响正在进行的训练/其他 GPU 任务，本次批量预标注未启动。\n"
+        "可先释放显存或等待训练结束后重试；也可在“模型配置”把推理设备改为 cpu，或只选择不占显存的 CPU 模型。"
     )

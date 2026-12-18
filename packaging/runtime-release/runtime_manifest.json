@@ -25,10 +25,10 @@
   ],
   "addons": {
     "rtm": {
-      "title": "RTM 姿态运行组件（CPU ONNX Runtime + rtmlib）",
+      "title": "RTM 姿态运行组件（ONNX Runtime GPU/CPU + rtmlib）",
       "archive": "addons/rtm-py312-win64.zip",
-      "size": 12968100,
-      "sha256": "744492146d513d574d07304328b290e2eb8b896abcacd4d37c6949688f63e221",
+      "size": 215200995,
+      "sha256": "6df9edbee306e5c85ca8b270e378493bcd828ae86cf3af44cd3871926de5a0bf",
       "verify_imports": [
         "onnxruntime",
         "rtmlib"

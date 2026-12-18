@@ -4,7 +4,7 @@
 Downloads/installs/uninstalls model bundles in a background controller that
 keeps running when the dialog is closed. Python environments are hidden from
 users; local weight selection is available for every model including RTMO /
-RTMPose / RTMW CPU ONNX pose models.
+RTMPose / RTMW pose models (CUDA first, CPU fallback).
 """
 from __future__ import annotations
 
@@ -95,9 +95,9 @@ WEIGHT_ATTRS = {
 }
 RTM_FAMILIES = {
     "rtmo": {
-        "title": "RTMO 姿态（多人一阶段 · CPU）",
+        "title": "RTMO 姿态（多人一阶段 · CUDA/CPU）",
         "desc": "官方 OpenMMLab 一阶段多人姿态 ONNX：自动检出人物并重标配对骨架，未配对的检测作为新骨架建议；"
-                "运行在 CPU，不占用训练显存。",
+                "优先 CUDA，无可用 GPU 时回退 CPU。启动前检查空闲显存，单帧/批量结束自动释放，不常驻显存。",
         "variants": [
             ("rtmo-s", "s（约 35 MB）"),
             ("rtmo-m", "m（约 79 MB）"),
@@ -105,9 +105,9 @@ RTM_FAMILIES = {
         ],
     },
     "rtmpose": {
-        "title": "RTMPose 姿态（逐人精标 · CPU）",
+        "title": "RTMPose 姿态（逐人精标 · CUDA/CPU）",
         "desc": "官方 OpenMMLab RTMPose body7（COCO-17）ONNX：按待确认骨架框逐人重标关键点；"
-                "运行在 CPU，不占用训练显存。",
+                "优先 CUDA，无可用 GPU 时回退 CPU。启动前检查空闲显存，单帧/批量结束自动释放，不常驻显存。",
         "variants": [
             ("rtmpose-t", "t · 256×192（约 12 MB）"),
             ("rtmpose-s", "s · 256×192（约 20 MB）"),
@@ -118,9 +118,9 @@ RTM_FAMILIES = {
         ],
     },
     "rtmw": {
-        "title": "RTMW 姿态（全身 133 点取 COCO-17 · CPU）",
+        "title": "RTMW 姿态（全身 133 点取 COCO-17 · CUDA/CPU）",
         "desc": "官方 OpenMMLab RTMW wholebody ONNX（取前 17 个 COCO 身体关键点）：按待确认骨架框逐人重标；"
-                "运行在 CPU，不占用训练显存。",
+                "优先 CUDA，无可用 GPU 时回退 CPU。启动前检查空闲显存，单帧/批量结束自动释放，不常驻显存。",
         "variants": [
             ("rtmw-m", "m · 256×192（约 55 MB）"),
             ("rtmw-l-256", "l · 256×192（约 203 MB）"),
@@ -216,6 +216,7 @@ class ModelConfigDialog(QDialog):
         title = QLabel("模型配置", objectName="rtTitle")
         intro = QLabel(
             "下载并安装模型即可使用，也可以为每个模型选择本地权重；运行环境由软件自动管理，无需手动配置。\n"
+            "GPU 模型与 RTM 姿态模型启动前都会检查显存余量，推理结束默认自动释放；RTM 优先 CUDA、无可用 GPU 回退 CPU。\n"
             "下载/安装任务在后台运行：关闭本窗口不会中断，主界面可看到进度，重新打开本窗口可继续查看或取消。",
             objectName="rtHint",
         )
@@ -225,7 +226,7 @@ class ModelConfigDialog(QDialog):
         header.addLayout(title_col, 1)
         root.addLayout(header)
 
-        # Scrollable cards (shared runtime, GPU models, CPU RTM pose models)
+        # Scrollable cards (shared runtime, GPU/object models, RTM pose models)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -325,7 +326,7 @@ class ModelConfigDialog(QDialog):
                 "local_clear": btn_clear,
             }
 
-        # CPU RTM pose family cards (variant combo + install/uninstall + local weight)
+        # RTM pose family cards (variant combo + install/uninstall + local weight)
         self._rtm_widgets: dict[str, dict] = {}
         for provider, spec in RTM_FAMILIES.items():
             card, card_layout = self._make_card(vertical=True)
@@ -392,7 +393,7 @@ class ModelConfigDialog(QDialog):
         self.edit_device = QLineEdit()
         self.edit_device.setPlaceholderText("cuda:0")
         self.edit_device.setFixedWidth(90)
-        self.edit_device.setToolTip("GPU 模型推理设备，默认 cuda:0；无 GPU 可填 cpu（RTM 姿态模型固定使用 CPU）")
+        self.edit_device.setToolTip("推理设备，默认 cuda:0；无 GPU 可填 cpu（RTM 姿态模型优先 CUDA，无可用 GPU 自动回退 CPU）")
         options_row.addWidget(self.edit_device)
         options_row.addSpacing(18)
         options_row.addWidget(QLabel("YOLO 置信度阈值:"))
@@ -763,8 +764,8 @@ class ModelConfigDialog(QDialog):
         if QMessageBox.question(
             self,
             "需要 RTM 姿态运行组件",
-            "使用本地 RTMO / RTMPose / RTMW 权重需要下载 RTM 姿态运行组件"
-            "（CPU ONNX Runtime + rtmlib，约 20 MB，不占显存）。\n是否现在下载安装？",
+            "使用本地 RTMO / RTMPose / RTMW 权重需要安装 RTM 姿态运行组件（exe 内置 ONNX Runtime GPU/CPU + rtmlib，"
+            "约 205 MB，解压到共享运行环境；CUDA 优先，无可用 GPU 回退 CPU，不常驻显存）。\n是否现在安装？",
         ) == QMessageBox.Yes:
             self._start_task("install_addon", title="RTM 姿态运行组件")
 
@@ -876,7 +877,7 @@ class ModelConfigDialog(QDialog):
                 QMessageBox.information(
                     self,
                     "RTM 姿态运行组件",
-                    "RTM 姿态运行组件（CPU ONNX Runtime + rtmlib）已安装完成，本地 RTMO/RTMPose/RTMW 权重可使用。",
+                    "RTM 姿态运行组件（ONNX Runtime GPU/CPU + rtmlib）已安装完成，本地 RTMO/RTMPose/RTMW 权重可使用。",
                 )
         elif action == "uninstall_bundle":
             self.lbl_progress.setText("模型已卸载")

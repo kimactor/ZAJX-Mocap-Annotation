@@ -169,7 +169,19 @@ class RuntimeManager:
         return os.path.join(self.runtime_root, f".labelpaw_addon_{_safe_name(addon_id)}.json")
 
     def addon_installed(self, addon_id: str = "rtm") -> bool:
-        return self.base_installed() and os.path.isfile(self.addon_marker_path(addon_id))
+        if not (self.base_installed() and os.path.isfile(self.addon_marker_path(addon_id))):
+            return False
+        spec = self._addon_catalog.get(addon_id) or {}
+        expected_sha = str(spec.get("sha256") or "").strip().lower()
+        if expected_sha:
+            try:
+                with open(self.addon_marker_path(addon_id), "r", encoding="utf-8") as f:
+                    marker = json.load(f)
+                if str(marker.get("sha256") or "").strip().lower() != expected_sha:
+                    return False
+            except (OSError, ValueError):
+                return False
+        return True
 
     def _run_addon_import_probe(self, staging_root: str, modules: list[str]) -> bool:
         site_dir = os.path.join(staging_root, "Lib", "site-packages")
@@ -223,6 +235,12 @@ class RuntimeManager:
             elif archive_name:
                 local_archive = ""
         title = str(spec.get("title") or "RTM 姿态运行组件")
+        if os.path.isfile(self.addon_marker_path(addon_id)):
+            # Old addon version: remove marker files only; package files are overwritten on extraction.
+            try:
+                os.remove(self.addon_marker_path(addon_id))
+            except OSError:
+                pass
         size = int(spec.get("size") or spec.get("archive_size") or 0)
         sha = str(spec.get("sha256") or spec.get("archive_sha256") or "")
         if not archive_name or not sha:
@@ -707,7 +725,7 @@ class RuntimeManager:
         addon_id = str(spec.get("requires_addon") or "").strip()
         if addon_id:
             if not self.addon_installed(addon_id):
-                progress_cb and self._emit(progress_cb, 0, 100, "安装 RTM 姿态运行组件（CPU ONNX）...")
+                progress_cb and self._emit(progress_cb, 0, 100, "安装 RTM 姿态运行组件（ONNX Runtime GPU/CPU）...")
             self.ensure_addon(addon_id, None, cancel_check)
 
         bundle_root = self.bundle_dir(bundle_id)
@@ -1026,7 +1044,7 @@ class RuntimeManager:
         if yolo_current != target_python:
             set_value("yolo_python", target_python)
 
-        # RTM pose families (RTMO / RTMPose / RTMW): CPU ONNX, one active variant each.
+        # RTM pose families (RTMO / RTMPose / RTMW): CUDA-first ONNX, one active variant each.
         rtm_bundles: list[tuple[str, str, str]] = []
         for bid in RTM_BUNDLE_IDS:
             if not self.bundle_installed(bid):

@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from .branding import app_icon, logo_pixmap
@@ -56,7 +57,8 @@ from .navigation import (
     first_camera_with_data,
     frame_has_raw_data,
 )
-from .gpu import check_vram_before_load
+from .gpu import check_vram_before_load, check_vram_for_providers
+from .locate_dialog import LocateAnythingDialog, parse_query_categories
 from .prelabel import (
     apply_locateanything_result,
     apply_rtmo_result,
@@ -142,6 +144,9 @@ QComboBox QAbstractItemView { background: #111827; color: #e2e8f0; selection-bac
 QCheckBox { color: #cbd5e1; spacing: 5px; }
 QStatusBar { background: #0b1220; color: #94a3b8; }
 QFrame#mcrecSeparator { background: #334155; max-width: 1px; min-width: 1px; }
+QFrame#mcrecAiGroup { background: #0f172a; border: 1px solid #243247; border-radius: 6px; }
+QLabel#mcrecPoseGroupLabel { color: #67e8f9; font-weight: 600; }
+QLabel#mcrecObjectGroupLabel { color: #fbbf24; font-weight: 600; }
 """
 
 
@@ -367,15 +372,37 @@ class McrecReviewWindow(QMainWindow):
         self.btnSources = QToolButton()
         self.btnSources.setText("方案可见 ▾")
         self.btnSources.setPopupMode(QToolButton.InstantPopup)
-        self.btnSources.setToolTip("选择哪些来源/推理方案的结果可见：原始 MCIS、Sapiens2、RTMO、RTMPose、RTMW、LocateAnything3B、YOLO、人工新增")
+        self.btnSources.setToolTip("勾选要显示在图像与列表中的来源/推理方案：原始 MCIS、Sapiens2、RTMO、RTMPose、RTMW、LocateAnything3B、YOLO、人工新增")
         self.source_menu = QMenu(self.btnSources)
-        self._source_actions = {}
+        source_panel = QWidget(self.source_menu)
+        source_layout = QVBoxLayout(source_panel)
+        source_layout.setContentsMargins(8, 6, 8, 6)
+        source_layout.setSpacing(4)
+        source_title = QLabel("勾选可见方案")
+        source_title.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        source_layout.addWidget(source_title)
+        self._source_checks: dict[str, QCheckBox] = {}
         for source_key in SOURCE_ORDER:
-            action = self.source_menu.addAction(source_swatch_icon(source_key), SOURCE_META[source_key][0])
-            action.setCheckable(True)
-            action.setChecked(True)
-            action.toggled.connect(self._on_sources_changed)
-            self._source_actions[source_key] = action
+            check = QCheckBox(SOURCE_META[source_key][0])
+            check.setIcon(source_swatch_icon(source_key))
+            check.setIconSize(QSize(12, 12))
+            check.setChecked(True)
+            check.toggled.connect(self._on_sources_changed)
+            source_layout.addWidget(check)
+            self._source_checks[source_key] = check
+        source_buttons = QHBoxLayout()
+        source_buttons.setSpacing(6)
+        btn_show_all = QPushButton("全部显示")
+        btn_show_all.clicked.connect(lambda: self._set_all_sources(True))
+        btn_show_none = QPushButton("全部隐藏")
+        btn_show_none.clicked.connect(lambda: self._set_all_sources(False))
+        source_buttons.addWidget(btn_show_all)
+        source_buttons.addWidget(btn_show_none)
+        source_buttons.addStretch(1)
+        source_layout.addLayout(source_buttons)
+        source_action = QWidgetAction(self.source_menu)
+        source_action.setDefaultWidget(source_panel)
+        self.source_menu.addAction(source_action)
         self.btnSources.setMenu(self.source_menu)
         data_row.addWidget(self.btnSources)
         self.chkAutoRelease = QCheckBox("单帧后释放显存")
@@ -388,83 +415,102 @@ class McrecReviewWindow(QMainWindow):
         data_row.addWidget(self.chkAutoRelease)
         outer.addLayout(data_row)
 
-        # Row 3: AI pre-annotation
+        # Row 3: AI pre-annotation grouped into pose models vs object detection models
         ai_row = QHBoxLayout()
         ai_row.setSpacing(6)
-        lbl_ai = QLabel("AI 预标注:")
-        lbl_ai.setStyleSheet("color: #f8fafc; font-weight: 600;")
-        lbl_ai.setToolTip("对当前帧当前相机运行模型，结果只作为待确认预标注写入，不覆盖已确认/已弃用目标。")
+
+        pose_group = QFrame(objectName="mcrecAiGroup")
+        pose_layout = QHBoxLayout(pose_group)
+        pose_layout.setContentsMargins(8, 4, 8, 4)
+        pose_layout.setSpacing(6)
+        lbl_pose = QLabel("姿态重标")
+        lbl_pose.setObjectName("mcrecPoseGroupLabel")
+        lbl_pose.setToolTip("姿态标定模型：重标已有待确认骨架的关键点；结果会同时显示在图像中，可随时在“方案可见”中勾选显隐")
+        pose_layout.addWidget(lbl_pose)
         self.btnSapiens = QPushButton("Sapiens2 重标本帧")
         self.btnSapiens.setIcon(source_swatch_icon("sapiens2"))
         self.btnSapiens.setIconSize(QSize(12, 12))
         self.btnSapiens.setToolTip(
-            "用 Sapiens2 对当前帧当前相机中“待确认”的骨架重新提取 COCO-17 关键点（粉色骨架，与原始 MCIS 蓝色区分）；\n"
+            "姿态重标：用 Sapiens2 对当前帧当前相机中“待确认”的骨架重新提取 COCO-17 关键点（粉色骨架，同时保留蓝色原始 MCIS 骨架对比）；\n"
             "bbox 来自当前预标注框，结果覆盖关键点但保持待确认，已确认/已弃用目标会跳过。\n"
             "单帧推理完成后默认自动释放显存，不影响正在进行的训练。"
         )
-        self.btnLocate = QPushButton("LocateAnything 检测本帧")
-        self.btnLocate.setIcon(source_swatch_icon("locateanything"))
-        self.btnLocate.setIconSize(QSize(12, 12))
-        self.btnLocate.setToolTip(
-            "用 LocateAnything3B 对当前帧当前相机按查询类别找物体，结果作为紫色待确认物体框加入；\n"
-            "重复运行会替换本工具上次添加且尚未确认的同类建议，已确认建议与原始 MCIS 物体框会同时保留。\n"
-            "单帧推理完成后默认自动释放显存，不影响正在进行的训练。"
-        )
-        self.btnSapiens.setEnabled(False)
-        self.btnBatchPrelabel = QPushButton("批量预标注...")
-        self.btnBatchPrelabel.setToolTip(
-            "选择一个帧范围、相机和模型，后台依次运行 Sapiens2 / RTMO / RTMPose / RTMW / YOLO / LocateAnything3B；\n"
-            "结果全部作为待确认预标注写入，可随时取消并保留已完成结果；批量结束后自动卸载模型释放显存。"
-        )
-        self.btnYolo = QToolButton()
-        self.btnYolo.setText("YOLO 预标注 ▾")
-        self.btnYolo.setPopupMode(QToolButton.InstantPopup)
-        self.btnYolo.setToolTip("使用模型配置中的 YOLO 检测/姿态权重预标注当前帧当前相机；结果作为待确认建议加入")
-        yolo_menu = QMenu(self.btnYolo)
-        self.actYoloDetect = yolo_menu.addAction(source_swatch_icon("yolo_detect"), "YOLO 检测本帧")
-        self.actYoloPose = yolo_menu.addAction(source_swatch_icon("yolo_pose"), "YOLO 姿态本帧")
-        self.btnYolo.setMenu(yolo_menu)
+        self.btnYoloPose = QPushButton("YOLO 姿态本帧")
+        self.btnYoloPose.setIcon(source_swatch_icon("yolo_pose"))
+        self.btnYoloPose.setIconSize(QSize(12, 12))
+        self.btnYoloPose.setToolTip("姿态重标：用 YOLO 姿态权重为当前帧当前相机添加待确认骨架建议（绿色）；与已有骨架同时显示")
         self.btnRtmPose = QToolButton()
-        self.btnRtmPose.setText("RTM 姿态本帧 ▾")
+        self.btnRtmPose.setText("RTM 姿态 ▾")
         self.btnRtmPose.setPopupMode(QToolButton.InstantPopup)
         self.btnRtmPose.setToolTip(
-            "使用 RTMO / RTMPose / RTMW 姿态模型重标当前帧当前相机的待确认骨架（CPU ONNX 推理，不占用训练显存）"
+            "姿态重标：RTMO / RTMPose / RTMW 姿态模型重标当前帧当前相机的待确认骨架\n"
+            "（优先 CUDA，无可用的 GPU 时回退 CPU；启动前检查显存余量，不常驻显存）"
         )
         rtm_menu = QMenu(self.btnRtmPose)
         self.actRtmo = rtm_menu.addAction(source_swatch_icon("rtmo"), "RTMO 重标本帧")
         self.actRtmpose = rtm_menu.addAction(source_swatch_icon("rtmpose"), "RTMPose 重标本帧")
         self.actRtmw = rtm_menu.addAction(source_swatch_icon("rtmw"), "RTMW 重标本帧")
+        self.actRtmo.setToolTip("RTMO 多人一阶段：重标待确认骨架并补充新骨架建议（CPU/GPU 自动）")
+        self.actRtmpose.setToolTip("RTMPose：逐人重标待确认骨架关键点（CPU/GPU 自动）")
+        self.actRtmw.setToolTip("RTMW：逐人重标待确认骨架关键点（CPU/GPU 自动）")
         self.btnRtmPose.setMenu(rtm_menu)
-        self.btnStopModel = QPushButton("停止模型/释放显存")
+        pose_layout.addWidget(self.btnSapiens)
+        pose_layout.addWidget(self.btnRtmPose)
+        pose_layout.addWidget(self.btnYoloPose)
+        ai_row.addWidget(pose_group)
+
+        object_group = QFrame(objectName="mcrecAiGroup")
+        object_layout = QHBoxLayout(object_group)
+        object_layout.setContentsMargins(8, 4, 8, 4)
+        object_layout.setSpacing(6)
+        lbl_object = QLabel("物体粗标")
+        lbl_object.setObjectName("mcrecObjectGroupLabel")
+        lbl_object.setToolTip("物体检测/定位模型：添加新的待确认物体框建议；原有 MCIS 物体框会同时保留")
+        object_layout.addWidget(lbl_object)
+        self.btnLocate = QPushButton("LocateAnything 粗标…")
+        self.btnLocate.setIcon(source_swatch_icon("locateanything"))
+        self.btnLocate.setIconSize(QSize(12, 12))
+        self.btnLocate.setToolTip(
+            "物体粗标：打开 LocateAnything3B 粗标对话框，输入或勾选建议的查询类别（如 person / box / bag）后检测本帧；\n"
+            "结果作为紫色待确认物体框加入，与原有 MCIS 物体框同时显示；重复运行只替换上次未确认的 LocateAnything 建议。\n"
+            "单帧推理完成后默认自动释放显存，不影响正在进行的训练。"
+        )
+        self.btnYoloDetect = QPushButton("YOLO 检测本帧")
+        self.btnYoloDetect.setIcon(source_swatch_icon("yolo_detect"))
+        self.btnYoloDetect.setIconSize(QSize(12, 12))
+        self.btnYoloDetect.setToolTip("物体粗标：用 YOLO 检测权重为当前帧当前相机添加待确认物体框建议（黄色）；与原有物体框同时显示")
+        self.editQuery = QLineEdit()
+        self.editQuery.setPlaceholderText("person</c>box")
+        self.editQuery.setToolTip("LocateAnything3B 上次使用的查询类别（多个用 </c> 分隔）；点击“LocateAnything 粗标…”打开建议类别对话框")
+        self.editQuery.setMinimumWidth(120)
+        self.editQuery.setMaximumWidth(190)
+        self.editQuery.setText(str(QSettings("LabelPaw", "LabelPaw").value("mcrec/locate_query", "person</c>box") or "person</c>box"))
+        object_layout.addWidget(self.btnLocate)
+        object_layout.addWidget(self.btnYoloDetect)
+        object_layout.addWidget(QLabel("查询:"))
+        object_layout.addWidget(self.editQuery)
+        ai_row.addWidget(object_group)
+
+        self.btnBatchPrelabel = QPushButton("批量预标注…")
+        self.btnBatchPrelabel.setToolTip(
+            "选择一个帧范围、相机和模型，后台依次运行姿态重标（Sapiens2 / RTMO / RTMPose / RTMW / YOLO 姿态）与物体粗标（LocateAnything3B / YOLO 检测）；\n"
+            "结果全部作为待确认预标注写入，可随时取消并保留已完成结果；批量结束后自动卸载模型释放显存。"
+        )
+        self.btnStopModel = QPushButton("停止模型")
         self.btnStopModel.setToolTip(
             "停止当前加载的外部模型进程并释放显存（不关闭软件，不终止其他进程/训练任务）；\n"
             "单帧推理后默认已自动释放，批量预标注请用进度窗口取消。"
         )
         self.btnStopModel.setEnabled(False)
         self.btnBatchPrelabel.setEnabled(False)
-        self.btnYolo.setEnabled(False)
+        self.btnYoloDetect.setEnabled(False)
+        self.btnYoloPose.setEnabled(False)
         self.btnRtmPose.setEnabled(False)
         self.btnSapiens.setEnabled(False)
         self.btnLocate.setEnabled(False)
-        self.editQuery = QLineEdit()
-        self.editQuery.setPlaceholderText("person</c>box")
-        self.editQuery.setToolTip("LocateAnything3B 查询类别，多个类别用 </c> 分隔（建议英文），例如 person</c>box</c>bag")
-        self.editQuery.setMinimumWidth(150)
-        self.editQuery.setMaximumWidth(240)
-        self.editQuery.setText(str(QSettings("LabelPaw", "LabelPaw").value("mcrec/locate_query", "person</c>box") or "person</c>box"))
         self.editQuery.setEnabled(False)
-        ai_row.addWidget(lbl_ai)
-        ai_row.addWidget(self.btnSapiens)
-        ai_row.addWidget(self.btnLocate)
-        ai_row.addWidget(self.btnYolo)
-        ai_row.addWidget(self.btnRtmPose)
         ai_row.addWidget(self.btnBatchPrelabel)
         ai_row.addWidget(self.btnStopModel)
-        ai_row.addWidget(QLabel("查询:"))
-        ai_row.addWidget(self.editQuery)
-        lbl_ai_note = QLabel("仅当前相机本帧，结果需人工确认后才进入导出")
-        lbl_ai_note.setStyleSheet("color: #64748b; font-size: 11px;")
-        ai_row.addWidget(lbl_ai_note)
         ai_row.addStretch(1)
         outer.addLayout(ai_row)
 
@@ -580,9 +626,11 @@ class McrecReviewWindow(QMainWindow):
         self.btnExportPose.clicked.connect(lambda: self._export_yolo("pose"))
         self.btnDtw.clicked.connect(self._open_dtw_dialog)
         self.btnSapiens.clicked.connect(self._run_sapiens2_current)
-        self.btnLocate.clicked.connect(self._run_locateanything_current)
+        self.btnLocate.clicked.connect(self._open_locateanything_dialog)
+        self.btnYoloDetect.clicked.connect(lambda: self._run_yolo_current("detect"))
+        self.btnYoloPose.clicked.connect(lambda: self._run_yolo_current("pose"))
         self.btnBatchPrelabel.clicked.connect(self._open_batch_dialog)
-        self.editQuery.returnPressed.connect(self._run_locateanything_current)
+        self.editQuery.returnPressed.connect(self._open_locateanything_dialog)
         self.btnPrev.clicked.connect(lambda: self._step_frame(-1))
         self.btnNext.clicked.connect(lambda: self._step_frame(1))
         self.spinFrame.valueChanged.connect(self._on_spin_changed)
@@ -596,8 +644,6 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.itemEdited.connect(self._on_item_edited)
         self.canvas.boxDrawn.connect(self._on_box_drawn)
-        self.actYoloDetect.triggered.connect(lambda: self._run_yolo_current("detect"))
-        self.actYoloPose.triggered.connect(lambda: self._run_yolo_current("pose"))
         self.actRtmo.triggered.connect(lambda: self._run_rtm_pose_current("rtmo"))
         self.actRtmpose.triggered.connect(lambda: self._run_rtm_pose_current("rtmpose"))
         self.actRtmw.triggered.connect(lambda: self._run_rtm_pose_current("rtmw"))
@@ -893,11 +939,11 @@ class McrecReviewWindow(QMainWindow):
     def _load_source_visibility(self) -> None:
         raw = str(QSettings("LabelPaw", "LabelPaw").value("mcrec/hidden_sources", "") or "")
         hidden = {part.strip() for part in raw.split(",") if part.strip()}
-        self._hidden_sources = {key for key in hidden if key in self._source_actions}
-        for key, action in self._source_actions.items():
-            action.blockSignals(True)
-            action.setChecked(key not in self._hidden_sources)
-            action.blockSignals(False)
+        self._hidden_sources = {key for key in hidden if key in self._source_checks}
+        for key, check in self._source_checks.items():
+            check.blockSignals(True)
+            check.setChecked(key not in self._hidden_sources)
+            check.blockSignals(False)
         self._apply_source_visibility()
 
     def _is_source_visible(self, source: Optional[str]) -> bool:
@@ -909,7 +955,7 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.set_show_raw_ghost(show_ghost)
 
     def _on_sources_changed(self, *_args) -> None:
-        hidden = {key for key, action in self._source_actions.items() if not action.isChecked()}
+        hidden = {key for key, check in self._source_checks.items() if not check.isChecked()}
         self._hidden_sources = hidden
         QSettings("LabelPaw", "LabelPaw").setValue("mcrec/hidden_sources", ",".join(sorted(hidden)))
         self._apply_source_visibility()
@@ -918,6 +964,28 @@ class McrecReviewWindow(QMainWindow):
             if item is None or not self._visible_in_ui(item):
                 self._select_item(None)
         self._refresh_list()
+
+    def _set_all_sources(self, visible: bool) -> None:
+        for check in self._source_checks.values():
+            check.blockSignals(True)
+            check.setChecked(bool(visible))
+            check.blockSignals(False)
+        self._on_sources_changed()
+
+    def _ensure_source_visible(self, source: str) -> None:
+        key = normalize_source(source)
+        check = self._source_checks.get(key)
+        if check is not None and not check.isChecked():
+            check.setChecked(True)
+
+    def _ensure_relabel_display_sources(self, source: str) -> None:
+        """Show both the original MCIS skeleton (blue) and the new relabel result."""
+        self._ensure_source_visible(source)
+        self._ensure_source_visible("mcrec")
+        if not self.chkRawGhost.isChecked():
+            self.chkRawGhost.setChecked(True)
+        else:
+            self._apply_source_visibility()
 
     def _on_auto_release_toggled(self, checked: bool) -> None:
         QSettings("LabelPaw", "LabelPaw").setValue("mcrec/auto_release_model", "true" if checked else "false")
@@ -1397,7 +1465,8 @@ class McrecReviewWindow(QMainWindow):
         self.btnDtw.setEnabled(bool(has_session and not export_running and not self._ai_busy))
         self.btnSapiens.setEnabled(can_ai)
         self.btnLocate.setEnabled(can_ai)
-        self.btnYolo.setEnabled(can_ai)
+        self.btnYoloDetect.setEnabled(can_ai)
+        self.btnYoloPose.setEnabled(can_ai)
         self.btnRtmPose.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
         self.btnAddBox.setEnabled(can_ai)
@@ -1706,7 +1775,7 @@ class McrecReviewWindow(QMainWindow):
                 self._update_model_service_controls()
         warning = check_vram_before_load(self.model_settings.device or "cuda:0", provider)
         if warning:
-            self.lblStatus.setText("当前显存余量不足，已取消启动 GPU 模型以保护训练任务；可改用 RTMO/RTMPose/RTMW（CPU）模型。")
+            self.lblStatus.setText("当前显存余量不足，已取消启动该模型以保护训练任务；可稍后重试或将推理设备改为 cpu。")
             QMessageBox.warning(self, "显存保护", warning)
             return False
         return True
@@ -1717,12 +1786,31 @@ class McrecReviewWindow(QMainWindow):
         if "out of memory" in lower or "cuda error: out of memory" in lower or "cuda oom" in lower:
             return (
                 message
-                + "\n\n模型进程已退出，不会影响其他训练任务；可释放显存后重试，或改用 CPU 运行的 RTMO/RTMPose/RTMW 姿态模型。"
+                + "\n\n模型进程已退出，不会影响其他训练任务；可释放显存后重试，或把推理设备改为 cpu 使用 RTMO/RTMPose/RTMW。"
             )
         return message
 
     def _parse_locate_categories(self, raw: str) -> list[str]:
-        return categories_from_text(raw)
+        return parse_query_categories(raw)
+
+    def _open_locateanything_dialog(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        if self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
+            return
+        dialog = LocateAnythingDialog(self.editQuery.text(), self)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            categories = dialog.categories()
+        finally:
+            dialog.deleteLater()
+        if not categories:
+            return
+        query = "</c>".join(categories)
+        self.editQuery.setText(query)
+        QSettings("LabelPaw", "LabelPaw").setValue("mcrec/locate_query", query)
+        self._run_locateanything_current(categories)
 
     def _run_sapiens2_current(self) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
@@ -1763,6 +1851,7 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed("Sapiens2 预标注", str(exc))
             return
         if applied:
+            self._ensure_relabel_display_sources("sapiens2")
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
@@ -1773,10 +1862,11 @@ class McrecReviewWindow(QMainWindow):
         self.lblStatus.setText(message)
         self._maybe_auto_release_model()
 
-    def _run_locateanything_current(self) -> None:
+    def _run_locateanything_current(self, categories: Optional[list[str]] = None) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
             return
-        categories = self._parse_locate_categories(self.editQuery.text())
+        if categories is None:
+            categories = self._parse_locate_categories(self.editQuery.text())
         if not categories:
             QMessageBox.information(self, "LocateAnything3B 预标注", "请输入至少一个查询类别，例如：person</c>box")
             return
@@ -1809,6 +1899,7 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed("LocateAnything3B 预标注", str(exc))
             return
         if added:
+            self._ensure_source_visible("locateanything")
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
@@ -1859,6 +1950,7 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed(title, str(exc))
             return
         if added:
+            self._ensure_source_visible("yolo_detect" if task == "detect" else "yolo_pose")
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
@@ -1882,7 +1974,7 @@ class McrecReviewWindow(QMainWindow):
         if provider == "rtmo":
             snapshot = prepare_rtmo_snapshot(self.items, self.project)
             payload = {"image_path": image_path}
-            busy_text = "正在请求 RTMO 检测并重标当前帧当前相机（CPU 推理，不占显存）..."
+            busy_text = "正在请求 RTMO 检测并重标当前帧当前相机（CUDA 优先，显存不足会提示）..."
         else:
             instances, snapshot = prepare_sapiens2_request(self.items, self.project)
             if not instances:
@@ -1893,7 +1985,9 @@ class McrecReviewWindow(QMainWindow):
                 )
                 return
             payload = {"image_path": image_path, "instances": instances}
-            busy_text = f"正在请求 {provider_label} 重标当前帧当前相机（CPU 推理，不占显存）..."
+            busy_text = f"正在请求 {provider_label} 重标当前帧当前相机（CUDA 优先，显存不足会提示）..."
+        if not self._ensure_gpu_budget(provider):
+            return
         frame_index, cam_id = self.frame_index, self.cam_id
         self._set_ai_busy(True)
         self.lblStatus.setText(busy_text)
@@ -1920,6 +2014,7 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed(f"{provider_label} 预标注", str(exc))
             return
         if applied:
+            self._ensure_relabel_display_sources(provider)
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
@@ -1939,6 +2034,10 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed("RTMO 预标注", str(exc))
             return
         if updated or added or removed:
+            if updated:
+                self._ensure_relabel_display_sources("rtmo")
+            else:
+                self._ensure_source_visible("rtmo")
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
@@ -2007,11 +2106,45 @@ class McrecReviewWindow(QMainWindow):
             QSettings("LabelPaw", "LabelPaw").setValue("mcrec/locate_query", query_text)
         self._start_batch(options)
 
+    def _ensure_batch_gpu_budget(self, options: dict) -> bool:
+        active_fn = getattr(self.model_service, "active_provider", None)
+        if active_fn is None:
+            return True  # test doubles / non-managed service
+        providers: list[str] = []
+        if options.get("run_sapiens2"):
+            providers.append("sapiens2")
+        if options.get("run_locate"):
+            providers.append("locateanything")
+        if options.get("run_yolo_detect"):
+            providers.append("yolo_detect")
+        if options.get("run_yolo_pose"):
+            providers.append("yolo_pose")
+        if options.get("run_rtmo"):
+            providers.append("rtmo")
+        if options.get("run_rtmpose"):
+            providers.append("rtmpose")
+        if options.get("run_rtmw"):
+            providers.append("rtmw")
+        if not providers:
+            return True
+        device = (self.model_settings.device or "cuda:0").strip() or "cuda:0"
+        if active_fn() is not None:
+            self.model_service.stop(silent=True)
+            self._update_model_service_controls()
+        warning = check_vram_for_providers(device, providers)
+        if warning:
+            self.lblStatus.setText("当前显存余量不足，已取消启动批量预标注以保护训练任务。")
+            QMessageBox.warning(self, "显存保护", warning)
+            return False
+        return True
+
     def _start_batch(self, options: dict) -> bool:
         if self._ai_busy or self.session is None or self.project is None:
             return False
         if self._batch_job is not None and self._batch_job.is_active():
             self.lblStatus.setText("已有批量预标注任务在运行。")
+            return False
+        if not self._ensure_batch_gpu_budget(options):
             return False
         if not self._save_project():
             QMessageBox.warning(self, "无法开始批量预标注", "保存当前校对项目失败。")

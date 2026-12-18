@@ -1294,13 +1294,15 @@ class DataNavigationTests(unittest.TestCase):
                 # Source visibility menu + scheme swatches + auto-release controls.
                 from labelpaw.mcrec.sources import SOURCE_ORDER
 
-                self.assertEqual(set(window._source_actions), set(SOURCE_ORDER))
+                self.assertEqual(set(window._source_checks), set(SOURCE_ORDER))
                 self.assertFalse(window.btnSapiens.icon().isNull())
                 self.assertFalse(window.btnLocate.icon().isNull())
+                self.assertFalse(window.btnYoloPose.icon().isNull())
+                self.assertFalse(window.btnYoloDetect.icon().isNull())
                 self.assertFalse(window.actRtmo.icon().isNull())
                 self.assertTrue(window.btnRtmPose.isEnabled())
                 self.assertTrue(window.chkRawGhost.isChecked())
-                self.assertEqual(window._source_actions["mcrec"].isChecked(), True)
+                self.assertEqual(window._source_checks["mcrec"].isChecked(), True)
                 window._goto_first_data()
                 app.processEvents()
                 self.assertEqual((window.frame_index, window.cam_id), (1, 1))
@@ -1308,12 +1310,21 @@ class DataNavigationTests(unittest.TestCase):
                 self.assertTrue(window._visible_in_ui(item))
                 self.assertTrue(window.canvas._is_visible(item))
                 self.assertTrue(window.canvas._show_raw_ghost)
-                window._source_actions["mcrec"].setChecked(False)
+                window._source_checks["mcrec"].setChecked(False)
                 self.assertFalse(window._visible_in_ui(item))
                 self.assertFalse(window.canvas._is_visible(item))
                 self.assertFalse(window.canvas._show_raw_ghost)
-                window._source_actions["mcrec"].setChecked(True)
+                window._source_checks["mcrec"].setChecked(True)
                 self.assertTrue(window._visible_in_ui(item))
+                self.assertTrue(window.canvas._show_raw_ghost)
+                # After a relabel, both original MCIS (blue ghost) and new scheme are auto-enabled.
+                window._source_checks["sapiens2"].setChecked(False)
+                window._source_checks["mcrec"].setChecked(False)
+                window.chkRawGhost.setChecked(False)
+                window._ensure_relabel_display_sources("sapiens2")
+                self.assertTrue(window._source_checks["sapiens2"].isChecked())
+                self.assertTrue(window._source_checks["mcrec"].isChecked())
+                self.assertTrue(window.chkRawGhost.isChecked())
                 self.assertTrue(window.canvas._show_raw_ghost)
             finally:
                 window.close()
@@ -2194,12 +2205,19 @@ class ReviewWindowSmokeTests(unittest.TestCase):
         with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=1024):
             warning = check_vram_before_load("cuda:0", "sapiens2")
             self.assertIn("显存", warning)
-            self.assertIn("RTMO", warning)
+            self.assertIn("RTM", warning)
         with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=12288):
             self.assertEqual(check_vram_before_load("cuda:0", "sapiens2"), "")
         with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=100):
             self.assertEqual(check_vram_before_load("cpu", "sapiens2"), "")
-            self.assertEqual(check_vram_before_load("cuda:0", "rtmo"), "")
+            self.assertIn("RTMO", check_vram_before_load("cuda:0", "rtmo"))
+            from labelpaw.mcrec.gpu import check_vram_for_providers
+
+            self.assertIn("RTMO", check_vram_for_providers("cuda:0", ["rtmo", "rtmpose"]))
+        with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=8192):
+            from labelpaw.mcrec.gpu import check_vram_for_providers
+
+            self.assertEqual(check_vram_for_providers("cuda:0", ["rtmo", "rtmpose", "rtmw"]), "")
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_python = os.path.join(tmp, "python.exe")
@@ -2207,16 +2225,114 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             for path in (fake_python, fake_model):
                 with open(path, "wb") as f:
                     f.write(b"x")
-            settings = ModelSettings(rtm_python=fake_python, rtmo_model_path=fake_model, rtmpose_model_path=fake_model)
+            settings = ModelSettings(
+                rtm_python=fake_python,
+                rtmo_model_path=fake_model,
+                rtmpose_model_path=fake_model,
+                device="cuda:0",
+            )
             service = ModelService(lambda: settings)
             program, args, _env = service._default_launch("rtmo")
             self.assertEqual(program, fake_python)
             self.assertIn("--provider", args)
             self.assertIn("rtmo", args)
             self.assertIn("--device", args)
-            self.assertIn("cpu", args)
+            self.assertIn("cuda:0", args)
             self.assertIn(fake_model, args)
+            settings.device = "cpu"
+            _p, args_cpu, _e = service._default_launch("rtmpose")
+            self.assertIn("cpu", args_cpu)
             self.assertEqual(service._provider_label("rtmpose"), "RTMPose")
+
+    def test_locate_query_dialog_suggestions_and_sync(self):
+        from labelpaw.mcrec.locate_dialog import LocateAnythingDialog, parse_query_categories
+
+        self.assertEqual(parse_query_categories("person</c>box, bag\nperson; cup"), ["person", "box", "bag", "cup"])
+        dialog = LocateAnythingDialog("person</c>box")
+        try:
+            checks = dialog._suggestion_checks
+            self.assertTrue(checks["person"].isChecked())
+            self.assertTrue(checks["box"].isChecked())
+            self.assertFalse(checks["bottle"].isChecked())
+            checks["bottle"].setChecked(True)
+            self.assertIn("bottle", dialog.categories())
+            checks["person"].setChecked(False)
+            self.assertNotIn("person", dialog.categories())
+            dialog.editQuery.setText("person; cone, bag")
+            self.assertTrue(checks["person"].isChecked())
+            self.assertFalse(checks["bottle"].isChecked())
+            self.assertEqual(dialog.categories(), ["person", "cone", "bag"])
+            dialog.set_categories(["chair", "person"])
+            self.assertEqual(dialog.query_text(), "chair</c>person")
+            self.assertTrue(checks["chair"].isChecked())
+            self.assertFalse(checks["box"].isChecked())
+        finally:
+            dialog.deleteLater()
+
+    def test_window_locate_dialog_integration_and_ai_groups(self):
+        from unittest import mock as umock
+
+        from PySide6.QtWidgets import QDialog, QFrame
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        class FakeDialog:
+            instances = []
+
+            def __init__(self, current_query="", parent=None):
+                self.current_query = current_query
+                FakeDialog.instances.append(self)
+
+            def exec(self):
+                return QDialog.Accepted
+
+            def categories(self):
+                return ["person", "box"]
+
+            def deleteLater(self):
+                pass
+
+        class FakeLocateService:
+            def __init__(self):
+                self.calls = []
+                self.stops = 0
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.calls.append((provider, payload))
+                on_ok({"boxes": [{"label": "person", "bbox": [5.0, 5.0, 30.0, 40.0]}]})
+
+            def stop(self, silent=False):
+                self.stops += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                groups = window.findChildren(QFrame, "mcrecAiGroup")
+                self.assertEqual(len(groups), 2)
+                self.assertIn("姿态重标", [lbl.text() for lbl in window.findChildren(type(window.lblStatus)) if lbl.objectName() == "mcrecPoseGroupLabel"])
+                self.assertIn("物体粗标", [lbl.text() for lbl in window.findChildren(type(window.lblStatus)) if lbl.objectName() == "mcrecObjectGroupLabel"])
+                window.model_service.stop(silent=True)
+                fake = FakeLocateService()
+                window.model_service = fake
+                window.chkAutoRelease.setChecked(True)
+                window.editQuery.setText("person</c>box")
+                FakeDialog.instances.clear()
+                with umock.patch("labelpaw.mcrec.window.LocateAnythingDialog", FakeDialog):
+                    window._open_locateanything_dialog()
+                self.assertEqual(len(FakeDialog.instances), 1)
+                self.assertEqual(FakeDialog.instances[0].current_query, "person</c>box")
+                self.assertEqual(fake.calls[0][0], "locateanything")
+                self.assertEqual(fake.calls[0][1]["categories"], ["person", "box"])
+                self.assertTrue(any(entry.get("source") == "locateanything" for entry in window.project.extras.values()))
+                self.assertGreaterEqual(fake.stops, 1)
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
 
     def test_model_service_echo_worker_and_provider_switch(self):
         from PySide6.QtCore import QProcessEnvironment
