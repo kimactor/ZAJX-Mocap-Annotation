@@ -242,6 +242,52 @@
         "locateanything_model_dir": "model",
         "locateanything_python": "<venv>/Scripts/python.exe"
       }
+    },
+    "yolo11s-detect": {
+      "id": "yolo11s-detect",
+      "provider": "yolo_detect",
+      "title": "YOLO11s 检测（Ultralytics）",
+      "description": "Ultralytics 官方 YOLO11s 目标检测预训练权重（约 19 MB），用于快速物体框预标注",
+      "repo_id": "Ultralytics/YOLO11",
+      "revision": "e29ec1d8e5b93c326cc756813767901997050a0a",
+      "license": "AGPL-3.0 / Ultralytics Enterprise License (see Ultralytics/YOLO11 README)",
+      "download_bytes": 19313732,
+      "files": [
+        {
+          "remote": "yolo11s.pt",
+          "local": "weights/yolo11s.pt",
+          "size": 19313732,
+          "sha256": "85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5",
+          "source_revision": "e29ec1d8e5b93c326cc756813767901997050a0a"
+        }
+      ],
+      "settings_mapping": {
+        "yolo_detect_weights": "weights/yolo11s.pt",
+        "yolo_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "yolo11s-pose": {
+      "id": "yolo11s-pose",
+      "provider": "yolo_pose",
+      "title": "YOLO11s 姿态（Ultralytics）",
+      "description": "Ultralytics 官方 YOLO11s-Pose 预训练权重（约 20 MB），用于快速骨架姿态预标注",
+      "repo_id": "Ultralytics/YOLO11",
+      "revision": "e29ec1d8e5b93c326cc756813767901997050a0a",
+      "license": "AGPL-3.0 / Ultralytics Enterprise License (see Ultralytics/YOLO11 README)",
+      "download_bytes": 20373161,
+      "files": [
+        {
+          "remote": "yolo11s-pose.pt",
+          "local": "weights/yolo11s-pose.pt",
+          "size": 20373161,
+          "sha256": "1060bda4a27012060eca246f9b2adeea22eabb045a1e58f8d229be29b7ebc2ba",
+          "source_revision": "e29ec1d8e5b93c326cc756813767901997050a0a"
+        }
+      ],
+      "settings_mapping": {
+        "yolo_pose_weights": "weights/yolo11s-pose.pt",
+        "yolo_python": "<venv>/Scripts/python.exe"
+      }
     }
   }
 }

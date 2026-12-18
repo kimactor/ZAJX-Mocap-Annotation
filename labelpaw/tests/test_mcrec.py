@@ -762,6 +762,8 @@ class RuntimeManagerTests(unittest.TestCase):
             put_file("nv-community/LocateAnything-3B", "locRev", "r/config.json", "model/config.json", b"{}"),
             put_file("nv-community/LocateAnything-3B", "locRev", "r/weights.bin", "model/weights.bin", b"locate-weights-data"),
         ]
+        yolo_det_file = put_file("Ultralytics/YOLO11", "yoloRev", "r/yolo11s.pt", "weights/yolo11s.pt", b"yolo-detect-weights")
+        yolo_pose_file = put_file("Ultralytics/YOLO11", "yoloRev", "r/yolo11s-pose.pt", "weights/yolo11s-pose.pt", b"yolo-pose-weights")
         bundles_manifest = {
             "schema": 1,
             "bundles": {
@@ -782,6 +784,26 @@ class RuntimeManagerTests(unittest.TestCase):
                     "revision": "locRev",
                     "license": "test-license-locate",
                     "files": loc_files,
+                },
+                "yolo11s-detect": {
+                    "id": "yolo11s-detect",
+                    "provider": "yolo_detect",
+                    "title": "YOLO11s 检测",
+                    "repo_id": "Ultralytics/YOLO11",
+                    "revision": "yoloRev",
+                    "license": "test-license-yolo",
+                    "files": [yolo_det_file],
+                    "settings_mapping": {"yolo_detect_weights": "weights/yolo11s.pt", "yolo_python": "<venv>/Scripts/python.exe"},
+                },
+                "yolo11s-pose": {
+                    "id": "yolo11s-pose",
+                    "provider": "yolo_pose",
+                    "title": "YOLO11s 姿态",
+                    "repo_id": "Ultralytics/YOLO11",
+                    "revision": "yoloRev",
+                    "license": "test-license-yolo",
+                    "files": [yolo_pose_file],
+                    "settings_mapping": {"yolo_pose_weights": "weights/yolo11s-pose.pt", "yolo_python": "<venv>/Scripts/python.exe"},
                 },
             },
         }
@@ -920,6 +942,56 @@ class RuntimeManagerTests(unittest.TestCase):
                 self.assertEqual([n for n in os.listdir(manager.bundles_root) if n.startswith(".")], [])
                 self.assertFalse(os.path.exists(os.path.join(manager.bundle_dir("sapiens2-pose-1b"), "weights", "sapiens2_1b_pose.safetensors")))
                 self.assertTrue(manager.base_installed())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+    def test_yolo_bundles_install_settings_and_uninstall_isolation(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_root, _ = self._build_fixture(tmp)
+            server, port = self._start_server(serve_root)
+            events = []
+
+            def venv_factory(base_python, bundle_root, bundle_id):
+                vp = os.path.join(bundle_root, "venv", "Scripts", "python.exe")
+                os.makedirs(os.path.dirname(vp), exist_ok=True)
+                with open(vp, "w", encoding="utf-8") as f:
+                    f.write("fake")
+                return vp
+
+            try:
+                manager = RuntimeManager(
+                    data_dir=os.path.join(tmp, "data"),
+                    repo_id="Maxjin/labelpaw-runtime-base",
+                    revision="master",
+                    url_template=f"http://127.0.0.1:{port}/{{repo_id}}/{{revision}}/{{path}}",
+                    venv_factory=venv_factory,
+                    selftest_runner=lambda bid, root, py: events.append(bid),
+                )
+                manager.ensure_base_runtime()
+                manager.install_bundle("yolo11s-detect")
+                manager.install_bundle("yolo11s-pose")
+                self.assertEqual(events, ["yolo11s-detect", "yolo11s-pose"])
+                settings = ModelSettings()
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.yolo_detect_weights, manager.bundle_file("yolo11s-detect", "weights/yolo11s.pt"))
+                self.assertEqual(settings.yolo_pose_weights, manager.bundle_file("yolo11s-pose", "weights/yolo11s-pose.pt"))
+                self.assertIn(settings.yolo_python, (manager.bundle_python("yolo11s-detect"), manager.bundle_python("yolo11s-pose")))
+                self.assertTrue(manager.uninstall_bundle("yolo11s-pose"))
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.yolo_pose_weights, "")
+                self.assertEqual(settings.yolo_detect_weights, manager.bundle_file("yolo11s-detect", "weights/yolo11s.pt"))
+                self.assertEqual(settings.yolo_python, manager.bundle_python("yolo11s-detect"))
+                manager.uninstall_bundle("yolo11s-detect")
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.yolo_detect_weights, "")
+                self.assertEqual(settings.yolo_python, manager.base_python)
+                manager.uninstall_base_runtime()
+                self.assertFalse(manager.base_installed())
             finally:
                 server.shutdown()
                 server.server_close()

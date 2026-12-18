@@ -28,17 +28,18 @@ C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\mcrec.spe
 
 - 主窗口「模型下载」打开管理器：
   - 基础运行时：从 ModelScope `Maxjin/labelpaw-runtime-base` 下载 `labelpaw-runtime-py312-torch271-cu128-win64.zip`（约 3.59 GiB），校验 SHA256，解压到 `<exe同级>/data/runtime-base/py312-torch271-cu128/`；共享只读，安装一次。
-  - `Sapiens2 Pose 1B` / `LocateAnything3B`：按 `bundles_manifest.json` 从 `facebook/sapiens2-pose-1b`、`nv-community/LocateAnything-3B` 的固定 revision 下载所需文件并逐个校验 SHA256，在 `<exe同级>/data/bundles/<id>/` 创建私有 `venv`（继承基础运行时）、专属缓存目录并运行 worker 加载自检；通过后自动填入「模型设置」。
+  - `Sapiens2 Pose 1B` / `LocateAnything3B` / `YOLO11s 检测` / `YOLO11s 姿态`：按 `bundles_manifest.json` 从 `facebook/sapiens2-pose-1b`、`nv-community/LocateAnything-3B`、`Ultralytics/YOLO11` 的固定 revision 下载所需文件并逐个校验 SHA256，在 `<exe同级>/data/bundles/<id>/` 创建私有 `venv`（继承基础运行时）、专属缓存目录并运行 worker 加载自检；通过后自动填入「模型设置」。
   - 卸载模型只删除对应 bundle 目录并清理相关路径；基础运行时在仍有模型依赖时禁止卸载。
 - 运行时/模型目录位于 exe 同级 `data/` 或项目根目录 `data/`（不纳入 Git）。失败/取消安装会清理 `.staging-*` 临时目录，不影响已有模型和基础运行时。
-- 运行时仓库固定 revision：`Maxjin/labelpaw-runtime-base@f1bdce9919caf3bd9173b3e52f27562bf0548b8b`（`runtime_manifest.json`、`bundles_manifest.json`、`labelpaw-runtime-py312-torch271-cu128-win64.zip`，SHA256 `80905ee2...3ec73`）。模型 bundle 固定官方 revision：`facebook/sapiens2-pose-1b@0f1e776c...`、`nv-community/LocateAnything-3B@db12a1fe...`。修改清单/更新运行时后需要同步更新 `runtime_manager.py` 的 `RUNTIME_REVISION` 并重新打包 exe。
+- 运行时仓库固定 revision：`Maxjin/labelpaw-runtime-base@0b99360570b7cabafa3926a83af13087ba221e60`（`runtime_manifest.json`、`bundles_manifest.json`、`labelpaw-runtime-py312-torch271-cu128-win64.zip`，SHA256 `80905ee2...3ec73`）。模型 bundle 固定官方 revision：`facebook/sapiens2-pose-1b@0f1e776c...`、`nv-community/LocateAnything-3B@db12a1fe...`、`Ultralytics/YOLO11@e29ec1d8...`（yolo11s.pt / yolo11s-pose.pt）。修改清单/更新运行时后需要同步更新 `runtime_manager.py` 的 `RUNTIME_REVISION` 并重新打包 exe。
 - 清单/锁文件备份见 `packaging/runtime-release/`（zip 与权重不入库，由 ModelScope 托管）。
-- YOLO：基础运行时已含 ultralytics；安装后自动填入 YOLO Python 环境，训练权重在「模型设置」选择（最近训练/浏览）。YOLO 仓库与权重不由本软件上传。
+- YOLO：可直接安装官方 `Ultralytics/YOLO11` 的 YOLO11s 检测/姿态 bundle（各自独立 venv/缓存）；训练权重仍可在「模型设置」用最近训练/浏览覆盖，覆盖不影响已安装 bundle。YOLO 仓库与权重不由本软件上传。
 
 ## 验证记录
 
 - 在 `label` 环境用 PyInstaller 6.22.2 构建成功，生成单文件 `dist/LabelPaw-MCRec.exe`（含运行时管理器/有数据帧跳转的版本，约 59 MB）。
-- 实机启动 exe 并传入 `D:\data\MCRec_261216172510`：新项目自动跳到第一个有数据帧 `17 / cam 0`（全部相机判定），窗口标题 `MCRec 多视角校对 — MCRec_261216172510`，界面与有数据帧跳转行正常渲染（PrintWindow 截图检查）。
+- 实机启动 exe 并传入 `D:\data\MCRec_261216172510`：新项目自动跳到第一个有数据帧 `17 / cam 0`（全部相机判定），窗口标题 `MCRec 多视角校对 — MCRec_261216172510`，界面与有数据帧跳转行正常渲染（PrintWindow 截图检查）；最新 exe 为 59,371,662 字节（含 YOLO11s 官方 bundle 下载项）。
+- 官方 Ultralytics YOLO11s 权重真实下载校验并推理：`yolo11s.pt` 下载 0.67 s、加载 4.9 s、第 1714 帧 cam 0 推理 4.0 s 返回 person 检测；`yolo11s-pose.pt` 下载 0.53 s、加载 3.0 s、推理 2.94 s 返回 person 及 17 个关键点。
 - 真实 ModelScope 下载/安装冒烟（data 目录测试）：
   - 基础运行时从 `Maxjin/labelpaw-runtime-base@f1bdce99` 下载 3.59 GiB、解压并导入 torch 2.7.1+cu128（CUDA 可用），耗时约 156 秒；
   - `sapiens2-pose-1b` bundle 下载 5.66 GiB、校验、建 venv、加载 1B 自检通过约 167.6 秒；1B 推理对真实第 1240 帧 cam 0 的 2 人返回 17 点（单次请求约 62 秒，`max_batch=1` 防止 16 GB 显存溢出）；

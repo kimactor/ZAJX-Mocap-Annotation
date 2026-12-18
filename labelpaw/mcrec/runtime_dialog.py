@@ -37,14 +37,18 @@ QProgressBar {
 QProgressBar::chunk { background: #0e7490; border-radius: 4px; }
 """
 
-BUNDLE_ORDER = ("sapiens2-pose-1b", "locateanything3b")
+BUNDLE_ORDER = ("sapiens2-pose-1b", "locateanything3b", "yolo11s-detect", "yolo11s-pose")
 BUNDLE_TITLES = {
     "sapiens2-pose-1b": "Sapiens2 Pose 1B",
     "locateanything3b": "LocateAnything3B（完整 BF16）",
+    "yolo11s-detect": "YOLO11s 检测（Ultralytics 官方）",
+    "yolo11s-pose": "YOLO11s 姿态（Ultralytics 官方）",
 }
 BUNDLE_DESCRIPTIONS = {
     "sapiens2-pose-1b": "官方模型仓库 facebook/sapiens2-pose-1b，权重约 6.08 GB；用于骨架关键点重标。",
     "locateanything3b": "官方/社区仓库 nv-community/LocateAnything-3B，约 7.66 GB（下载约 7.1 GiB）；用于按类别定位物体框。",
+    "yolo11s-detect": "官方仓库 Ultralytics/YOLO11 的 yolo11s.pt（约 19 MB）；用于快速物体框预标注。",
+    "yolo11s-pose": "官方仓库 Ultralytics/YOLO11 的 yolo11s-pose.pt（约 20 MB）；用于快速骨架姿态预标注。",
 }
 
 
@@ -112,8 +116,8 @@ class RuntimeManagerDialog(QDialog):
         title = QLabel("基础运行时与模型下载（ModelScope）", objectName="rtTitle")
         root.addWidget(title)
         intro = QLabel(
-            "基础运行时只下载/安装一次（共享只读）；每个模型 bundle 有独立目录、venv 和缓存，"
-            "下载校验、自检通过后才登记可用，卸载只删除自己的目录，不影响其他模型。\n"
+            "基础运行时只下载/安装一次（共享只读）；每个模型 bundle（Sapiens2-1B / LocateAnything3B / YOLO11s 检测/姿态）"
+            "有独立目录、venv 和缓存，下载校验、自检通过后才登记可用，卸载只删除自己的目录，不影响其他模型。\n"
             "模型权重来自官方 ModelScope 仓库，本软件只自建基础运行时仓库。需要可写目录与网络，下载后可离线使用。"
         )
         intro.setObjectName("rtHint")
@@ -165,8 +169,8 @@ class RuntimeManagerDialog(QDialog):
             }
 
         yolo_note = QLabel(
-            "YOLO：基础运行时已包含 ultralytics，安装后会自动填入“模型设置 → YOLO Python 环境”；"
-            "训练得到的 best.pt 请在“模型设置”中用“最近训练”或浏览选择（权重仍可独立替换，不影响其他模型）。"
+            "YOLO：可在此直接安装 Ultralytics 官方 YOLO11s 检测/姿态 bundle（各自独立 venv 与缓存）；"
+            "训练得到的 best.pt 仍可在“模型设置”中用“最近训练”或浏览覆盖权重路径（不影响已安装 bundle）。"
         )
         yolo_note.setObjectName("rtHint")
         yolo_note.setWordWrap(True)

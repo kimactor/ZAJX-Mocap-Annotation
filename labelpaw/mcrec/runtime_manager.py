@@ -30,7 +30,7 @@ from labelpaw.config.paths import get_app_root_dir
 
 RUNTIME_REPO_ID = "Maxjin/labelpaw-runtime-base"
 # Pinned commit containing runtime zip, runtime_manifest.json and bundles_manifest.json.
-RUNTIME_REVISION = "f1bdce9919caf3bd9173b3e52f27562bf0548b8b"
+RUNTIME_REVISION = "0b99360570b7cabafa3926a83af13087ba221e60"
 RUNTIME_ID = "py312-torch271-cu128"
 RUNTIME_MANIFEST_NAME = "runtime_manifest.json"
 BUNDLES_MANIFEST_NAME = "bundles_manifest.json"
@@ -38,6 +38,7 @@ MODELSCOPE_URL_TEMPLATE = "https://modelscope.cn/models/{repo_id}/resolve/{revis
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 CHUNK_SIZE = 1024 * 1024
 LARGE_FILE_NOTICE_S = 0.5
+CATALOG_BUNDLE_IDS = ("sapiens2-pose-1b", "locateanything3b", "yolo11s-detect", "yolo11s-pose")
 
 
 class RuntimeManagerError(RuntimeError):
@@ -360,7 +361,7 @@ class RuntimeManager:
             raise RuntimeManagerError("创建 bundle venv 后未找到 python.exe")
         return venv_python
 
-    def _run_selftest(self, bundle_id: str, bundle_root: str, venv_python: str) -> None:
+    def _run_selftest(self, bundle_id: str, bundle_root: str, venv_python: str, spec: Optional[dict] = None) -> None:
         if self._selftest_runner is not None:
             self._selftest_runner(bundle_id, bundle_root, venv_python)
             return
@@ -368,14 +369,28 @@ class RuntimeManager:
             from .providers.process_client import worker_script_path
         except Exception as exc:
             raise RuntimeManagerError(f"无法定位 worker 脚本: {exc}") from exc
-        if bundle_id == "sapiens2-pose-1b":
+        provider = str((spec or {}).get("provider") or "")
+        if bundle_id == "sapiens2-pose-1b" or provider == "sapiens2":
             worker = "sapiens2_worker.py"
             model = os.path.join(bundle_root, "weights", "sapiens2_1b_pose.safetensors")
             args = [venv_python, "-u", worker_script_path(worker), "--model", model, "--device", self.device]
-        elif bundle_id == "locateanything3b":
+        elif bundle_id == "locateanything3b" or provider in ("locateanything", "locateanything3b"):
             worker = "locateanything_worker.py"
             model = os.path.join(bundle_root, "model")
             args = [venv_python, "-u", worker_script_path(worker), "--model", model, "--device", self.device]
+        elif provider in ("yolo_detect", "yolo_pose") or bundle_id.startswith("yolo"):
+            task = "detect" if provider == "yolo_detect" or bundle_id.endswith("detect") else "pose"
+            files = (spec or {}).get("files") or []
+            weight_rel = ""
+            for item in files:
+                local = str(item.get("local") or "")
+                if local.lower().endswith((".pt", ".onnx")):
+                    weight_rel = local
+                    break
+            if not weight_rel:
+                weight_rel = "weights/yolo11s.pt" if task == "detect" else "weights/yolo11s-pose.pt"
+            model = os.path.join(bundle_root, weight_rel.replace("/", os.sep))
+            args = [venv_python, "-u", worker_script_path("yolo_worker.py"), "--model", model, "--task", task, "--device", self.device]
         else:
             raise RuntimeManagerError(f"未知 bundle 类型: {bundle_id}")
         try:
@@ -472,7 +487,7 @@ class RuntimeManager:
             with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(bundle_manifest, f, ensure_ascii=False, indent=2)
             self._emit(progress_cb, total_bytes, total_bytes, f"{title} 自检中（加载模型）...")
-            self._run_selftest(bundle_id, staging, venv_python)
+            self._run_selftest(bundle_id, staging, venv_python, spec)
             self._check_cancel(cancel_check)
             # Atomic-ish replacement with rollback on move failure.
             backup = os.path.join(self.bundles_root, f".trash-{safe_id}-{int(time.time())}")
@@ -540,7 +555,11 @@ class RuntimeManager:
             },
             "bundles": {},
         }
-        for bundle_id in ("sapiens2-pose-1b", "locateanything3b"):
+        ids = list(CATALOG_BUNDLE_IDS)
+        for extra_id in self._known_bundle_ids():
+            if extra_id not in ids:
+                ids.append(extra_id)
+        for bundle_id in ids:
             info = self.installed_info(bundle_id)
             result["bundles"][bundle_id] = {
                 "installed": self.bundle_installed(bundle_id),
@@ -567,9 +586,49 @@ class RuntimeManager:
                 if value and os.path.abspath(value).startswith(os.path.abspath(loc_dir) + os.sep):
                     setattr(settings, attr, "")
                     changed = True
-        if self.base_installed():
+        # YOLO: each installed YOLO bundle is independent; use the newest per task.
+        yolo_bundles: list[tuple[str, str, dict]] = []
+        for bundle_id in self._known_bundle_ids():
+            if not self.bundle_installed(bundle_id):
+                continue
+            info = self.installed_info(bundle_id) or {}
+            provider = info.get("provider")
+            if provider in ("yolo_detect", "yolo_pose"):
+                yolo_bundles.append((str(info.get("installed_at") or ""), bundle_id, info))
+        yolo_bundles.sort(key=lambda item: item[0])
+        # Clear weights whose files no longer exist (uninstalled bundles).
+        for attr in ("yolo_detect_weights", "yolo_pose_weights"):
+            value = getattr(settings, attr, "")
+            if value and not os.path.isfile(value):
+                settings_abs = os.path.abspath(value)
+                if settings_abs.startswith(os.path.abspath(self.bundles_root) + os.sep):
+                    setattr(settings, attr, "")
+                    changed = True
+        for provider, attr, default_rel in (
+            ("yolo_detect", "yolo_detect_weights", "weights/yolo11s.pt"),
+            ("yolo_pose", "yolo_pose_weights", "weights/yolo11s-pose.pt"),
+        ):
+            candidates = [item for item in yolo_bundles if item[2].get("provider") == provider]
+            if not candidates:
+                continue
+            _, newest_id, newest_info = candidates[-1]
+            rel = default_rel
+            mapping = newest_info.get("settings_mapping") or {}
+            if mapping.get(attr):
+                rel = str(mapping[attr])
+            weight_path = self.bundle_file(newest_id, rel)
+            if os.path.isfile(weight_path) and getattr(settings, attr, "") != weight_path:
+                setattr(settings, attr, weight_path)
+                changed = True
+        if yolo_bundles:
+            _, active_id, _ = yolo_bundles[-1]
+            active_python = self.bundle_python(active_id)
+            if getattr(settings, "yolo_python", "") != active_python:
+                settings.yolo_python = active_python
+                changed = True
+        elif self.base_installed():
             base_py = self.base_python
-            if not getattr(settings, "yolo_python", "") or not os.path.isfile(settings.yolo_python) or settings.yolo_python == base_py:
+            if not getattr(settings, "yolo_python", "") or not os.path.isfile(settings.yolo_python):
                 if settings.yolo_python != base_py:
                     settings.yolo_python = base_py
                     changed = True

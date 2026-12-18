@@ -20,6 +20,16 @@
 >
 > Older entries: see DEVLOG-archive/ (once archiving starts).
 
+## [2026-12-18 13:33] Change #11: Official Ultralytics YOLO11s bundles in model manager
+
+- **Purpose**: Let the runtime/model manager install official YOLO11s detect/pose weights as independent pluggable bundles instead of only manual local weights.
+- **Approach**: Added `Ultralytics/YOLO11` (pinned revision `e29ec1d8e5b93c326cc756813767901997050a0a`) entries `yolo11s-detect` (`yolo11s.pt`, 19,313,732 bytes, sha256 85a76f...) and `yolo11s-pose` (`yolo11s-pose.pt`, 20,373,161 bytes, sha256 1060bd...) to `bundles_manifest.json`; uploaded updated manifest to `Maxjin/labelpaw-runtime-base`, new pinned commit `0b99360570b7cabafa3926a83af13087ba221e60`. RuntimeManager now handles `yolo_detect`/`yolo_pose` provider selftest via `yolo_worker.py`, reports catalog bundles in status, and maps the newest installed bundle per YOLO task to `yolo_detect_weights`/`yolo_pose_weights`, using its bundle venv python (cache-isolated) and falling back to base runtime or clearing on uninstall. RuntimeManagerDialog lists both YOLO11s bundles with install/uninstall controls.
+- **Proposal**: Keep official weights hosted by Ultralytics on ModelScope; only base runtime manifests are self-hosted. Trained/fine-tuned YOLO weights still override via Model Settings.
+- **Decision**: Implemented and uploaded manifest. `RUNTIME_REVISION` updated to `0b9936...`; docs/pinned revision updated; exe rebuilt.
+- **Files**: `labelpaw/mcrec/runtime_manager.py`, `runtime_dialog.py`, `runtime_manager` tests, `packaging/runtime-release/bundles_manifest.json`, `packaging/README.md`, `AGENTS.md`, `DEVLOG.md`.
+- **Risks**: `yolo_python` is a single setting, so with both YOLO detect and pose bundles the newest bundle's venv is used for both (both inherit the same base runtime); uninstalling it falls back to the remaining bundle/base. Trained custom YOLO weights are not auto-bundled (manual Model Settings). Token used only via temp env var outside repo and deleted; should be rotated after chat exposure.
+- **Verification**: 59 unittest cases OK (new YOLO bundle install/settings mapping/uninstall isolation using fake selftest). Real official URL download+sha check: `yolo11s.pt` 0.67 s (sha ok), worker load 4.9 s + frame 1714 cam 0 detect 4.0 s -> person [487.91,156.86,639.73,408.73]; `yolo11s-pose.pt` 0.53 s (sha ok), load 3.0 s + 2.94 s -> person with 17 keypoints. Rebuilt `dist/LabelPaw-MCRec.exe` 59,371,662 bytes and smoke-launched with real session (window title OK).
+
 ## [2026-12-18 12:51] Change #10: Runtime/model manager via ModelScope, data-frame jump, Sapiens2-1B only
 
 - **Purpose**: Implement the first-use ModelScope download architecture (only base runtime self-hosted; official model repos for Sapiens2-1B and LocateAnything3B), pluggable/clean model bundles, and the “jump to frames with data in any camera” navigation feature.
