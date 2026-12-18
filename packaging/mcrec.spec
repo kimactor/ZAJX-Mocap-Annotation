@@ -22,6 +22,12 @@ for name in ("logo.png", "logo-64.png", "logo.ico"):
     if os.path.isfile(asset):
         datas.append((asset, "assets"))
 
+vendor_dir = os.path.join(ROOT, "packaging", "vendor")
+if os.path.isdir(vendor_dir):
+    for name in sorted(os.listdir(vendor_dir)):
+        if name.endswith(".zip"):
+            datas.append((os.path.join(vendor_dir, name), "packaging/vendor"))
+
 a = Analysis(
     [os.path.join(ROOT, "packaging", "mcrec_launcher.py")],
     pathex=[ROOT],

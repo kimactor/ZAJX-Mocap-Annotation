@@ -102,6 +102,24 @@ class ModelService(QObject):
                 raise ValueError("LocateAnything3B 运行环境尚未就绪，请先在“模型配置”中下载并安装模型，或下载共享运行环境。")
             if not model or not os.path.isdir(model):
                 raise ValueError(f"LocateAnything3B 模型目录不存在，请在“模型配置”中下载安装，或重新选择本地模型目录。\n当前路径: {model}")
+        elif provider in ("rtmo", "rtmpose", "rtmw"):
+            attr = {"rtmo": "rtmo_model_path", "rtmpose": "rtmpose_model_path", "rtmw": "rtmw_model_path"}[provider]
+            label = {"rtmo": "RTMO", "rtmpose": "RTMPose", "rtmw": "RTMW"}[provider]
+            python = settings.rtm_python.strip()
+            model = str(getattr(settings, attr, "") or "").strip()
+            script = worker_script_path("rtm_pose_worker.py")
+            if not python or not os.path.isfile(python):
+                raise ValueError(f"{label} 运行环境尚未就绪，请先在“模型配置”中下载并安装 RTM 姿态模型/共享运行环境。")
+            if not model or not os.path.isfile(model):
+                raise ValueError(f"{label} 模型权重不存在，请在“模型配置”中下载安装，或重新选择本地权重。\n当前路径: {model}")
+            if not os.path.isfile(script):
+                raise ValueError(f"找不到模型 worker 脚本: {script}")
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert("PYTHONIOENCODING", "utf-8")
+            env.insert("PYTHONUTF8", "1")
+            _apply_bundle_cache_env(env, python)
+            args = ["-u", script, "--provider", provider, "--model", model, "--device", "cpu"]
+            return python, args, env
         elif provider in ("yolo_detect", "yolo_pose"):
             python = settings.yolo_python.strip()
             task = "detect" if provider == "yolo_detect" else "pose"
@@ -203,6 +221,12 @@ class ModelService(QObject):
             return "YOLO 检测"
         if provider == "yolo_pose":
             return "YOLO 姿态"
+        if provider == "rtmo":
+            return "RTMO"
+        if provider == "rtmpose":
+            return "RTMPose"
+        if provider == "rtmw":
+            return "RTMW"
         return provider
 
     def _shutdown_process(self) -> None:

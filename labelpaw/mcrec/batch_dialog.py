@@ -45,6 +45,9 @@ class BatchPrelabelDialog(QDialog):
         default_query: str = "person</c>box",
         yolo_detect_available: bool = False,
         yolo_pose_available: bool = False,
+        rtmo_available: bool = False,
+        rtmpose_available: bool = False,
+        rtmw_available: bool = False,
         parent=None,
     ):
         super().__init__(parent)
@@ -58,8 +61,9 @@ class BatchPrelabelDialog(QDialog):
         root = QVBoxLayout(self)
         intro = QLabel(
             "在后台按帧范围和相机批量运行模型。结果只作为待确认预标注写入校对项目：\n"
-            "Sapiens2 只更新“待确认”的骨架关键点；LocateAnything3B / YOLO 检测添加物体建议；YOLO 姿态添加骨架建议；\n"
-            "同一来源上次未确认的建议会被替换，已确认结果都不会被覆盖。"
+            "Sapiens2 / RTMPose / RTMW 只更新“待确认”的骨架关键点；RTMO 重标配对骨架并添加新骨架建议；\n"
+            "LocateAnything3B / YOLO 检测添加物体建议；YOLO 姿态添加骨架建议；同一来源上次未确认的建议会被替换，\n"
+            "已确认结果都不会被覆盖。RTMO / RTMPose / RTMW 使用 CPU ONNX 推理，不占用显存；批量结束后自动释放模型。"
         )
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #94a3b8; font-size: 12px;")
@@ -122,10 +126,27 @@ class BatchPrelabelDialog(QDialog):
         models_row.setSpacing(14)
         self.chk_sapiens = QCheckBox("Sapiens2 重标骨架")
         self.chk_sapiens.setChecked(True)
+        self.chk_rtmo = QCheckBox("RTMO 重标/新增骨架")
+        self.chk_rtmo.setChecked(bool(rtmo_available))
+        if not rtmo_available:
+            self.chk_rtmo.setEnabled(False)
+            self.chk_rtmo.setToolTip("请先在“模型配置”中下载安装 RTMO 姿态模型，或选择本地权重")
+        self.chk_rtmpose = QCheckBox("RTMPose 重标骨架")
+        self.chk_rtmpose.setChecked(bool(rtmpose_available))
+        if not rtmpose_available:
+            self.chk_rtmpose.setEnabled(False)
+            self.chk_rtmpose.setToolTip("请先在“模型配置”中下载安装 RTMPose 姿态模型，或选择本地权重")
+        self.chk_rtmw = QCheckBox("RTMW 重标骨架")
+        self.chk_rtmw.setChecked(bool(rtmw_available))
+        if not rtmw_available:
+            self.chk_rtmw.setEnabled(False)
+            self.chk_rtmw.setToolTip("请先在“模型配置”中下载安装 RTMW 姿态模型，或选择本地权重")
         self.chk_locate = QCheckBox("LocateAnything3B 检测物体")
         self.chk_locate.setChecked(True)
         models_row.addWidget(self.chk_sapiens)
-        models_row.addWidget(self.chk_locate)
+        models_row.addWidget(self.chk_rtmo)
+        models_row.addWidget(self.chk_rtmpose)
+        models_row.addWidget(self.chk_rtmw)
         models_row.addStretch(1)
         yolo_row = QHBoxLayout()
         yolo_row.setSpacing(14)
@@ -139,6 +160,7 @@ class BatchPrelabelDialog(QDialog):
         if not yolo_pose_available:
             self.chk_yolo_pose.setEnabled(False)
             self.chk_yolo_pose.setToolTip("请先在“模型配置”中下载安装 YOLO 姿态模型，或选择本地权重")
+        yolo_row.addWidget(self.chk_locate)
         yolo_row.addWidget(self.chk_yolo_detect)
         yolo_row.addWidget(self.chk_yolo_pose)
         yolo_row.addStretch(1)
@@ -174,6 +196,9 @@ class BatchPrelabelDialog(QDialog):
             self.spin_end.valueChanged,
             self.spin_step.valueChanged,
             self.chk_sapiens.toggled,
+            self.chk_rtmo.toggled,
+            self.chk_rtmpose.toggled,
+            self.chk_rtmw.toggled,
             self.chk_locate.toggled,
             self.chk_yolo_detect.toggled,
             self.chk_yolo_pose.toggled,
@@ -195,6 +220,9 @@ class BatchPrelabelDialog(QDialog):
         cam_count = sum(1 for check in self.cam_checks.values() if check.isChecked())
         models = (
             int(self.chk_sapiens.isChecked())
+            + int(self.chk_rtmo.isChecked())
+            + int(self.chk_rtmpose.isChecked())
+            + int(self.chk_rtmw.isChecked())
             + int(locate_on)
             + int(self.chk_yolo_detect.isChecked())
             + int(self.chk_yolo_pose.isChecked())
@@ -203,8 +231,9 @@ class BatchPrelabelDialog(QDialog):
         step_text = f"（步长 {step}）" if step > 1 else ""
         lines = [
             f"将处理 {frame_count} 帧{step_text} × {cam_count} 相机，最多 {requests} 个模型请求"
-            "（Sapiens2 会跳过没有待确认骨架的相机帧）。",
-            "模型首次加载或切换约 10~25 秒，每个请求约 1~4 秒；运行中可取消，已完成的结果会保留。",
+            "（Sapiens2 / RTMPose / RTMW 会跳过没有待确认骨架的相机帧，RTMO 对每帧执行多人检测）。",
+            "Sapiens2/Locate/YOLO 首次加载约 10~25 秒；RTMO/RTMPose/RTMW 为 CPU 推理（约 0.2~1 秒/帧，不占显存）。",
+            "运行中可取消，已完成的结果会保留；批量结束/取消后自动卸载模型并释放显存。",
         ]
         self.lbl_summary.setText("\n".join(lines))
 
@@ -221,7 +250,15 @@ class BatchPrelabelDialog(QDialog):
             return
         if not any(
             check.isChecked()
-            for check in (self.chk_sapiens, self.chk_locate, self.chk_yolo_detect, self.chk_yolo_pose)
+            for check in (
+                self.chk_sapiens,
+                self.chk_rtmo,
+                self.chk_rtmpose,
+                self.chk_rtmw,
+                self.chk_locate,
+                self.chk_yolo_detect,
+                self.chk_yolo_pose,
+            )
         ):
             QMessageBox.warning(self, "未选择模型", "请至少勾选一个要运行的模型。")
             return
@@ -238,6 +275,9 @@ class BatchPrelabelDialog(QDialog):
             "frame_step": int(self.spin_step.value()),
             "resume": bool(self.chk_resume.isChecked()),
             "run_sapiens2": bool(self.chk_sapiens.isChecked()),
+            "run_rtmo": bool(self.chk_rtmo.isChecked()),
+            "run_rtmpose": bool(self.chk_rtmpose.isChecked()),
+            "run_rtmw": bool(self.chk_rtmw.isChecked()),
             "run_locate": bool(self.chk_locate.isChecked()),
             "run_yolo_detect": bool(self.chk_yolo_detect.isChecked()),
             "run_yolo_pose": bool(self.chk_yolo_pose.isChecked()),

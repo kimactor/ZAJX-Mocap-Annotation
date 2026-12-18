@@ -288,6 +288,331 @@
         "yolo_pose_weights": "weights/yolo11s-pose.pt",
         "yolo_python": "<venv>/Scripts/python.exe"
       }
+    },
+    "rtmo-s": {
+      "id": "rtmo-s",
+      "provider": "rtmo",
+      "title": "RTMO-s 姿态（CPU 多人一阶段，AP 68.6）",
+      "description": "RTMO-s 多人一阶段姿态 ONNX（640×640，COCO-17）",
+      "repo_id": "OpenMMLab/RTMO",
+      "revision": "dac2bf74",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 36442532,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-s_8xb32-600e_body7-640x640-dac2bf74_20231211.zip",
+          "remote": "rtmo-s_8xb32-600e_body7-640x640-dac2bf74_20231211.zip",
+          "local": "model/rtmo-s.onnx",
+          "size": 36442532,
+          "sha256": "3da7ad88b209f9da8be87ba5c325610639af04de3b5c8a96649b98cd9e2848a2",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmo_model_path": "model/rtmo-s.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmo-m": {
+      "id": "rtmo-m",
+      "provider": "rtmo",
+      "title": "RTMO-m 姿态（CPU 多人一阶段，AP 72.6）",
+      "description": "RTMO-m 多人一阶段姿态 ONNX（640×640，COCO-17）",
+      "repo_id": "OpenMMLab/RTMO",
+      "revision": "39e78cc4",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 82659451,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-m_16xb16-600e_body7-640x640-39e78cc4_20231211.zip",
+          "remote": "rtmo-m_16xb16-600e_body7-640x640-39e78cc4_20231211.zip",
+          "local": "model/rtmo-m.onnx",
+          "size": 82659451,
+          "sha256": "6b9d3be1323cc030444f731bbe593ea61f59b9481e23da2f8b60cb4b72136e16",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmo_model_path": "model/rtmo-m.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmo-l": {
+      "id": "rtmo-l",
+      "provider": "rtmo",
+      "title": "RTMO-l 姿态（CPU 多人一阶段，AP 74.8）",
+      "description": "RTMO-l 多人一阶段姿态 ONNX（640×640，COCO-17）",
+      "repo_id": "OpenMMLab/RTMO",
+      "revision": "b37118ce",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 163241029,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmo/onnx_sdk/rtmo-l_16xb16-600e_body7-640x640-b37118ce_20231211.zip",
+          "remote": "rtmo-l_16xb16-600e_body7-640x640-b37118ce_20231211.zip",
+          "local": "model/rtmo-l.onnx",
+          "size": 163241029,
+          "sha256": "17b361174d759d974879f9fb46d564ae658d004bfa070e6f1c9ad275d3fd6b87",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmo_model_path": "model/rtmo-l.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-t": {
+      "id": "rtmpose-t",
+      "provider": "rtmpose",
+      "title": "RTMPose-t 姿态（CPU，256×192，AP 65.9）",
+      "description": "RTMPose-t body7 ONNX（256×192，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "026a1439",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 12547710,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-t_simcc-body7_pt-body7_420e-256x192-026a1439_20230504.zip",
+          "remote": "rtmpose-t_simcc-body7_pt-body7_420e-256x192-026a1439_20230504.zip",
+          "local": "model/rtmpose-t.onnx",
+          "size": 12547710,
+          "sha256": "937003a70832d9cc34ea16927f504792f3133e92dda1b9c626236bbbe9e805cb",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-t.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-s": {
+      "id": "rtmpose-s",
+      "provider": "rtmpose",
+      "title": "RTMPose-s 姿态（CPU，256×192，AP 69.7）",
+      "description": "RTMPose-s body7 ONNX（256×192，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "acd4a1ef",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 20496303,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip",
+          "remote": "rtmpose-s_simcc-body7_pt-body7_420e-256x192-acd4a1ef_20230504.zip",
+          "local": "model/rtmpose-s.onnx",
+          "size": 20496303,
+          "sha256": "7673922e531014906ca4f0f239b7e233b740146a10b632deaa2a28d45470d802",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-s.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-m": {
+      "id": "rtmpose-m",
+      "provider": "rtmpose",
+      "title": "RTMPose-m 姿态（CPU，256×192，AP 74.9）",
+      "description": "RTMPose-m body7 ONNX（256×192，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "e48f03d0",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 50799818,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+          "remote": "rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+          "local": "model/rtmpose-m.onnx",
+          "size": 50799818,
+          "sha256": "f7fbb6c5c11a1bb70f3d445e4ddec5d144ea89ad5649c081ef976f9b24a0b741",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-m.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-l-256": {
+      "id": "rtmpose-l-256",
+      "provider": "rtmpose",
+      "title": "RTMPose-l 姿态（CPU，256×192，AP 76.7）",
+      "description": "RTMPose-l body7 ONNX（256×192，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "4dba18fc",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 103235246,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-l_simcc-body7_pt-body7_420e-256x192-4dba18fc_20230504.zip",
+          "remote": "rtmpose-l_simcc-body7_pt-body7_420e-256x192-4dba18fc_20230504.zip",
+          "local": "model/rtmpose-l-256.onnx",
+          "size": 103235246,
+          "sha256": "121f42bf3f3e28f2cf254696ae649e58459513f65d2b4580959b688c0b2c8302",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-l-256.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-l-384": {
+      "id": "rtmpose-l-384",
+      "provider": "rtmpose",
+      "title": "RTMPose-l 姿态（CPU，384×288，AP 78.3）",
+      "description": "RTMPose-l body7 ONNX（384×288，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "3f5a1437",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 103712404,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-l_simcc-body7_pt-body7_420e-384x288-3f5a1437_20230504.zip",
+          "remote": "rtmpose-l_simcc-body7_pt-body7_420e-384x288-3f5a1437_20230504.zip",
+          "local": "model/rtmpose-l-384.onnx",
+          "size": 103712404,
+          "sha256": "fed40dcfafdbadaebaa9681569f6594220313bd90f29d8ff039256076745f349",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-l-384.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmpose-x": {
+      "id": "rtmpose-x",
+      "provider": "rtmpose",
+      "title": "RTMPose-x 姿态（CPU，384×288，AP 78.8）",
+      "description": "RTMPose-x body7 ONNX（384×288，COCO-17）",
+      "repo_id": "OpenMMLab/RTMPose",
+      "revision": "71d7b7e9",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 184294200,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-x_simcc-body7_pt-body7_700e-384x288-71d7b7e9_20230629.zip",
+          "remote": "rtmpose-x_simcc-body7_pt-body7_700e-384x288-71d7b7e9_20230629.zip",
+          "local": "model/rtmpose-x.onnx",
+          "size": 184294200,
+          "sha256": "1174dd5ccf780501835017eb7376a93fc202238457549a8af8f6aa6d44ae548a",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmpose_model_path": "model/rtmpose-x.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmw-m": {
+      "id": "rtmw-m",
+      "provider": "rtmw",
+      "title": "RTMW-m 姿态（CPU，全身133取COCO-17，256×192）",
+      "description": "RTMW-m wholebody ONNX（256×192，取前17 COCO点）",
+      "repo_id": "OpenMMLab/RTMW",
+      "revision": "20231122",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 58100176,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-dw-m-s_simcc-cocktail14_270e-256x192_20231122.zip",
+          "remote": "rtmw-dw-m-s_simcc-cocktail14_270e-256x192_20231122.zip",
+          "local": "model/rtmw-m.onnx",
+          "size": 58100176,
+          "sha256": "a5c2bcd897a654e99df2e04e2a24724aea79f668d4d2a44f9146063ddccc27a3",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmw_model_path": "model/rtmw-m.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmw-l-256": {
+      "id": "rtmw-l-256",
+      "provider": "rtmw",
+      "title": "RTMW-l 姿态（CPU，全身133取COCO-17，256×192）",
+      "description": "RTMW-l wholebody ONNX（256×192，取前17 COCO点）",
+      "repo_id": "OpenMMLab/RTMW",
+      "revision": "20231122",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 212739469,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-dw-x-l_simcc-cocktail14_270e-256x192_20231122.zip",
+          "remote": "rtmw-dw-x-l_simcc-cocktail14_270e-256x192_20231122.zip",
+          "local": "model/rtmw-l-256.onnx",
+          "size": 212739469,
+          "sha256": "1e3e77558dfc199129bfff1c583e51b4ee190914de6ae30688243c20163c148c",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmw_model_path": "model/rtmw-l-256.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmw-l-384": {
+      "id": "rtmw-l-384",
+      "provider": "rtmw",
+      "title": "RTMW-l 姿态（CPU，全身133取COCO-17，384×288）",
+      "description": "RTMW-l wholebody ONNX（384×288，取前17 COCO点）",
+      "repo_id": "OpenMMLab/RTMW",
+      "revision": "20231122",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 213433855,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.zip",
+          "remote": "rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.zip",
+          "local": "model/rtmw-l-384.onnx",
+          "size": 213433855,
+          "sha256": "a87e1af41a0a067776dba7d46e1c21c8f6e9f18e247e0e606718dd1f31e96ffd",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmw_model_path": "model/rtmw-l-384.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "rtmw-x": {
+      "id": "rtmw-x",
+      "provider": "rtmw",
+      "title": "RTMW-x 姿态（CPU，全身133取COCO-17，384×288）",
+      "description": "RTMW-x wholebody ONNX（384×288，取前17 COCO点）",
+      "repo_id": "OpenMMLab/RTMW",
+      "revision": "0949e3a9",
+      "license": "Apache-2.0 (OpenMMLab MMPose / RTMPose / RTMO / RTMW; see upstream repository)",
+      "download_bytes": 343227726,
+      "requires_addon": "rtm",
+      "files": [
+        {
+          "url": "https://download.openmmlab.com/mmpose/v1/projects/rtmw/onnx_sdk/rtmw-x_simcc-cocktail13_pt-ucoco_270e-384x288-0949e3a9_20230925.zip",
+          "remote": "rtmw-x_simcc-cocktail13_pt-ucoco_270e-384x288-0949e3a9_20230925.zip",
+          "local": "model/rtmw-x.onnx",
+          "size": 343227726,
+          "sha256": "e2635599f6d14152af4bb3e97f90881a782b003857514c76cc341794364ffbdd",
+          "archive": true
+        }
+      ],
+      "settings_mapping": {
+        "rtmw_model_path": "model/rtmw-x.onnx",
+        "rtm_python": "<venv>/Scripts/python.exe"
+      }
     }
   }
 }

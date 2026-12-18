@@ -1072,6 +1072,129 @@ class RuntimeManagerTests(unittest.TestCase):
                 server.server_close()
 
 
+    def test_rtm_bundle_addon_archive_and_family_replace(self):
+        import hashlib
+        import zipfile
+
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_root, _ = self._build_fixture(tmp)
+            server, port = self._start_server(serve_root)
+            try:
+                vendor_dir = os.path.join(tmp, "vendor")
+                os.makedirs(vendor_dir, exist_ok=True)
+                addon_zip = os.path.join(vendor_dir, "fake-rtm.zip")
+                with zipfile.ZipFile(addon_zip, "w") as zf:
+                    zf.writestr("Lib/site-packages/fakertm.py", "VALUE = 1\n")
+                addon_bytes = open(addon_zip, "rb").read()
+                addon_sha = hashlib.sha256(addon_bytes).hexdigest()
+                addon_catalog = {
+                    "rtm": {
+                        "title": "fake rtm addon",
+                        "archive": "fake-rtm.zip",
+                        "size": len(addon_bytes),
+                        "sha256": addon_sha,
+                        "verify_imports": ["fakertm"],
+                    }
+                }
+                manifest_path = os.path.join(serve_root, "Maxjin", "labelpaw-runtime-base", "master", "bundles_manifest.json")
+                manifest = json.load(open(manifest_path, encoding="utf-8"))
+                payload_hashes = {}
+                for bundle_id in ("rtmo-s", "rtmo-m"):
+                    zip_rel = f"openmmlab/rtmo/test/{bundle_id}.zip"
+                    zip_path = os.path.join(serve_root, zip_rel.replace("/", os.sep))
+                    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
+                    with zipfile.ZipFile(zip_path, "w") as zf:
+                        zf.writestr("pkg/end2end.onnx", f"{bundle_id}-onnx".encode())
+                    zip_bytes = open(zip_path, "rb").read()
+                    payload_hashes[bundle_id] = hashlib.sha256(zip_bytes).hexdigest()
+                    manifest["bundles"][bundle_id] = {
+                        "id": bundle_id,
+                        "provider": "rtmo",
+                        "title": f"RTMO {bundle_id}",
+                        "repo_id": "openmmlab/rtmo",
+                        "revision": "test",
+                        "license": "test-rtm",
+                        "requires_addon": "rtm",
+                        "files": [
+                            {
+                                "remote": f"{bundle_id}.zip",
+                                "local": f"model/{bundle_id}.onnx",
+                                "size": len(zip_bytes),
+                                "sha256": payload_hashes[bundle_id],
+                                "archive": True,
+                            }
+                        ],
+                        "settings_mapping": {
+                            "rtmo_model_path": f"model/{bundle_id}.onnx",
+                            "rtm_python": "<venv>/Scripts/python.exe",
+                        },
+                    }
+                self._dump_text(manifest_path, json.dumps(manifest))
+                events = []
+
+                def venv_factory(base_python, bundle_root, bundle_id):
+                    vp = os.path.join(bundle_root, "venv", "Scripts", "python.exe")
+                    os.makedirs(os.path.dirname(vp), exist_ok=True)
+                    with open(vp, "w", encoding="utf-8") as f:
+                        f.write("fake-venv-python")
+                    return vp
+
+                manager = RuntimeManager(
+                    data_dir=os.path.join(tmp, "data"),
+                    repo_id="Maxjin/labelpaw-runtime-base",
+                    revision="master",
+                    url_template=f"http://127.0.0.1:{port}/{{repo_id}}/{{revision}}/{{path}}",
+                    venv_factory=venv_factory,
+                    selftest_runner=lambda bid, root, py: events.append(bid),
+                    addon_probe=lambda staging: os.path.isfile(os.path.join(staging, "Lib", "site-packages", "fakertm.py")),
+                    bundled_addon_dir=vendor_dir,
+                    addon_catalog=addon_catalog,
+                )
+                manager.ensure_base_runtime()
+                manager.install_bundle("rtmo-s")
+                self.assertEqual(events, ["rtmo-s"])
+                self.assertTrue(manager.addon_installed("rtm"))
+                self.assertTrue(os.path.isfile(os.path.join(manager.runtime_root, "Lib", "site-packages", "fakertm.py")))
+                onnx_s = manager.bundle_file("rtmo-s", "model/rtmo-s.onnx")
+                self.assertEqual(open(onnx_s, "rb").read(), b"rtmo-s-onnx")
+
+                settings = ModelSettings()
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.rtmo_model_path, onnx_s)
+                self.assertEqual(settings.rtm_python, manager.bundle_python("rtmo-s"))
+                self.assertEqual(manager.custom_weight("rtmo-s", settings), "")
+
+                # Installing another variant replaces the family's active bundle.
+                manager.install_bundle("rtmo-m")
+                self.assertFalse(manager.bundle_installed("rtmo-s"))
+                self.assertTrue(manager.bundle_installed("rtmo-m"))
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.rtmo_model_path, manager.bundle_file("rtmo-m", "model/rtmo-m.onnx"))
+                self.assertEqual(settings.rtm_python, manager.bundle_python("rtmo-m"))
+
+                # Local RTM override survives bundle uninstall; rtm_python falls back to base.
+                local_onnx = os.path.join(tmp, "local_rtmo.onnx")
+                with open(local_onnx, "wb") as f:
+                    f.write(b"local-onnx")
+                settings.rtmo_model_path = local_onnx
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.rtmo_model_path, local_onnx)
+                manager.uninstall_bundle("rtmo-m")
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.rtmo_model_path, local_onnx)
+                self.assertEqual(settings.rtm_python, manager.base_python)
+                settings.rtmo_model_path = ""
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.rtmo_model_path, "")
+                self.assertEqual(settings.rtm_python, manager.base_python)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 class DataNavigationTests(unittest.TestCase):
     def _make_empty_prefix_fixture(self, tmp: str) -> str:
         session_dir = make_recording(tmp, write_images=True)
@@ -1167,6 +1290,31 @@ class DataNavigationTests(unittest.TestCase):
                 self.assertEqual((window.frame_index, window.cam_id), (1, 1))
                 window._goto_next_data()
                 self.assertEqual(window.frame_index, 2)
+
+                # Source visibility menu + scheme swatches + auto-release controls.
+                from labelpaw.mcrec.sources import SOURCE_ORDER
+
+                self.assertEqual(set(window._source_actions), set(SOURCE_ORDER))
+                self.assertFalse(window.btnSapiens.icon().isNull())
+                self.assertFalse(window.btnLocate.icon().isNull())
+                self.assertFalse(window.actRtmo.icon().isNull())
+                self.assertTrue(window.btnRtmPose.isEnabled())
+                self.assertTrue(window.chkRawGhost.isChecked())
+                self.assertEqual(window._source_actions["mcrec"].isChecked(), True)
+                window._goto_first_data()
+                app.processEvents()
+                self.assertEqual((window.frame_index, window.cam_id), (1, 1))
+                item = next(it for it in window.items if it.source == "mcrec")
+                self.assertTrue(window._visible_in_ui(item))
+                self.assertTrue(window.canvas._is_visible(item))
+                self.assertTrue(window.canvas._show_raw_ghost)
+                window._source_actions["mcrec"].setChecked(False)
+                self.assertFalse(window._visible_in_ui(item))
+                self.assertFalse(window.canvas._is_visible(item))
+                self.assertFalse(window.canvas._show_raw_ghost)
+                window._source_actions["mcrec"].setChecked(True)
+                self.assertTrue(window._visible_in_ui(item))
+                self.assertTrue(window.canvas._show_raw_ghost)
             finally:
                 window.close()
                 window.deleteLater()
@@ -1299,6 +1447,47 @@ class PrelabelHelperTests(unittest.TestCase):
             self.assertEqual((applied, skipped), (0, 1))
             self.assertNotIn(extra_id, project.extras)
             self.assertNotIn(extra_id, project.items)
+
+    def test_apply_rtmo_matches_pending_and_adds_new_skeleton_extras(self):
+        from labelpaw.mcrec.prelabel import apply_rtmo_result, prepare_rtmo_snapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            session = MCRecSession(session_dir)
+            frame = session.load_frame(0)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            raw_id = items_for_camera(frame, 0, project)[0].id
+            points = [[20.0 + i, 10.0 + i * 0.5, 0.9] for i in range(17)]
+            items = items_for_camera(frame, 0, project)
+            snapshot = prepare_rtmo_snapshot(items, project)
+            result = {
+                "detections": [
+                    {"bbox": [1, 1, 30, 30], "keypoints": points, "score": 0.88},
+                    {"bbox": [200, 200, 260, 320], "keypoints": points, "score": 0.77},
+                ]
+            }
+            updated, added, removed, skipped = apply_rtmo_result(project, snapshot, result, 0, 0)
+            self.assertEqual((updated, added, removed, skipped), (1, 1, 0, 0))
+            self.assertEqual(project.get_entry(raw_id)["source"], "rtmo")
+            self.assertEqual(project.get_entry(raw_id)["keypoints"][0], [20.0, 10.0, 0.9])
+            refreshed = items_for_camera(frame, 0, project)
+            rtmo_extras = [it for it in refreshed if it.is_extra and it.source == "rtmo"]
+            self.assertEqual(len(rtmo_extras), 1)
+            self.assertEqual(rtmo_extras[0].status, STATUS_PENDING)
+            self.assertEqual(rtmo_extras[0].kind, KIND_SKELETON)
+            self.assertEqual(len(rtmo_extras[0].keypoints), 17)
+
+            # Rerun replaces the old pending RTMO extra; confirmed targets are not overwritten.
+            project.apply_status(raw_id, STATUS_CONFIRMED)
+            items = items_for_camera(frame, 0, project)
+            snapshot2 = prepare_rtmo_snapshot(items, project)
+            updated, added, removed, skipped = apply_rtmo_result(project, snapshot2, result, 0, 0)
+            self.assertEqual(updated, 0)
+            self.assertEqual(added, 2)  # confirmed raw skeleton not matched; both detections become extras
+            self.assertEqual(removed, 1)
+            self.assertEqual(project.get_status(raw_id), STATUS_CONFIRMED)
+            self.assertEqual(project.get_entry(raw_id)["source"], "rtmo")
+            self.assertEqual(project.get_entry(raw_id)["keypoints"][0], [20.0, 10.0, 0.9])
 
     def test_apply_locateanything_replaces_pending_keeps_confirmed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1874,6 +2063,161 @@ class ReviewWindowSmokeTests(unittest.TestCase):
         self.assertFalse(pixmap.isNull())
         self.assertLessEqual(max(pixmap.width(), pixmap.height()), 24)
 
+    def test_model_config_rtm_cards_local_weights_and_hidden_env(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_dialog import ModelConfigDialog
+        from labelpaw.mcrec.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = RuntimeManager(data_dir=os.path.join(tmp, "data"), revision="master")
+            settings = ModelSettings(sapiens2_checkpoint="", locateanything_model_dir="")
+            dialog = ModelConfigDialog(manager, settings)
+            try:
+                self.assertEqual(set(dialog._rtm_widgets), {"rtmo", "rtmpose", "rtmw"})
+                self.assertEqual(dialog._rtm_widgets["rtmo"]["combo"].count(), 3)
+                self.assertEqual(dialog._rtm_widgets["rtmpose"]["combo"].count(), 6)
+                self.assertEqual(dialog._rtm_widgets["rtmw"]["combo"].count(), 4)
+                combo = dialog._rtm_widgets["rtmpose"]["combo"]
+                combo.setCurrentIndex(combo.findData("rtmpose-m"))
+                self.assertEqual(dialog._selected_rtm_bundle("rtmpose"), "rtmpose-m")
+                local_onnx = os.path.join(tmp, "local_rtmo.onnx")
+                with open(local_onnx, "wb") as f:
+                    f.write(b"onnx")
+                dialog._set_local_weight("rtmo-s", local_onnx)
+                self.assertEqual(settings.rtmo_model_path, local_onnx)
+                self.assertEqual(dialog._rtm_widgets["rtmo"]["local_edit"].text(), local_onnx)
+                self.assertTrue(dialog.btn_close.isEnabled())
+                dialog._clear_local_weight("rtmo-s")
+                self.assertEqual(settings.rtmo_model_path, "")
+                self.assertEqual(dialog._rtm_widgets["rtmo"]["local_edit"].text(), "")
+            finally:
+                dialog.deleteLater()
+
+    def test_model_config_dialog_closes_while_background_install_continues(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_dialog import ModelConfigDialog
+        from labelpaw.mcrec.runtime_manager import RuntimeCancelled
+        from labelpaw.mcrec.runtime_tasks import RuntimeTaskController
+
+        class SlowManager:
+            def __init__(self):
+                self.base = False
+
+            def status(self):
+                return {
+                    "base": {"installed": self.base, "dir": "", "python": "", "runtime_id": "fake"},
+                    "bundles": {},
+                }
+
+            def custom_weight(self, bundle_id, settings):
+                return ""
+
+            def addon_installed(self, addon_id="rtm"):
+                return True
+
+            def base_installed(self):
+                return self.base
+
+            def bundle_installed(self, bundle_id):
+                return False
+
+            def installed_info(self, bundle_id):
+                return None
+
+            def apply_installed_to_settings(self, settings):
+                if self.base and settings.yolo_python != "fake-base-python":
+                    settings.yolo_python = "fake-base-python"
+                    return True
+                return False
+
+            def ensure_base_runtime(self, progress_cb=None, cancel_check=None):
+                for index in range(1, 6):
+                    if cancel_check and cancel_check():
+                        raise RuntimeCancelled("已取消")
+                    time.sleep(0.03)
+                    if progress_cb:
+                        progress_cb(index, 5, f"下载 fake {index}/5")
+                self.base = True
+                return "fake-base-python"
+
+        manager = SlowManager()
+        settings = ModelSettings(sapiens2_checkpoint="", locateanything_model_dir="", yolo_python="")
+        saved = []
+        controller = RuntimeTaskController(manager, lambda: settings, lambda s: saved.append(s.yolo_python))
+        dialog = ModelConfigDialog(manager, settings, lambda s: saved.append(s.yolo_python), controller=controller)
+        try:
+            dialog._start_task("install_base", title="共享运行环境")
+            self.assertTrue(controller.is_busy())
+            self.assertTrue(dialog.btn_close.isEnabled())  # closing must be allowed during background task
+            self.assertTrue(dialog.btn_cancel_task.isEnabled())
+            dialog.reject()  # closes immediately; download keeps running in controller
+            self.assertTrue(controller.is_busy())
+            deadline = time.time() + 5.0
+            while controller.is_busy() and time.time() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            for _ in range(20):
+                self.app.processEvents()
+                if not controller.is_busy():
+                    break
+                time.sleep(0.01)
+            self.assertFalse(controller.is_busy())
+            self.assertTrue(manager.base)
+            self.assertEqual(settings.yolo_python, "fake-base-python")
+            self.assertTrue(saved)
+            reopened = ModelConfigDialog(manager, settings, None, controller=controller)
+            try:
+                self.assertIn("已安装", reopened.lbl_base_status.text())
+                self.assertFalse(reopened.btn_cancel_task.isEnabled())
+                self.assertTrue(reopened.btn_close.isEnabled())
+            finally:
+                reopened.deleteLater()
+        finally:
+            controller.wait_for_stop(2000)
+            dialog.deleteLater()
+
+    def test_source_colors_swatches_visibility_and_gpu_helpers(self):
+        from unittest import mock
+
+        from labelpaw.mcrec.gpu import check_vram_before_load
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.providers.process_client import ModelService
+        from labelpaw.mcrec.sources import SOURCE_META, SOURCE_ORDER, source_color_hex, source_label
+
+        colors = {source_color_hex(key, "skeleton") for key in SOURCE_ORDER}
+        self.assertGreaterEqual(len(colors), 7)
+        self.assertNotEqual(source_color_hex("mcrec"), source_color_hex("sapiens2"))
+        self.assertNotEqual(source_color_hex("mcrec", "object"), source_color_hex("locateanything", "object"))
+        self.assertEqual(source_label("sapiens2"), "Sapiens2")
+        self.assertIn("rtmo", SOURCE_META)
+
+        with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=1024):
+            warning = check_vram_before_load("cuda:0", "sapiens2")
+            self.assertIn("显存", warning)
+            self.assertIn("RTMO", warning)
+        with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=12288):
+            self.assertEqual(check_vram_before_load("cuda:0", "sapiens2"), "")
+        with mock.patch("labelpaw.mcrec.gpu.query_free_vram_mb", return_value=100):
+            self.assertEqual(check_vram_before_load("cpu", "sapiens2"), "")
+            self.assertEqual(check_vram_before_load("cuda:0", "rtmo"), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_python = os.path.join(tmp, "python.exe")
+            fake_model = os.path.join(tmp, "rtmo-s.onnx")
+            for path in (fake_python, fake_model):
+                with open(path, "wb") as f:
+                    f.write(b"x")
+            settings = ModelSettings(rtm_python=fake_python, rtmo_model_path=fake_model, rtmpose_model_path=fake_model)
+            service = ModelService(lambda: settings)
+            program, args, _env = service._default_launch("rtmo")
+            self.assertEqual(program, fake_python)
+            self.assertIn("--provider", args)
+            self.assertIn("rtmo", args)
+            self.assertIn("--device", args)
+            self.assertIn("cpu", args)
+            self.assertIn(fake_model, args)
+            self.assertEqual(service._provider_label("rtmpose"), "RTMPose")
+
     def test_model_service_echo_worker_and_provider_switch(self):
         from PySide6.QtCore import QProcessEnvironment
 
@@ -2159,6 +2503,90 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             saved = OverlayProject(project_path)
             self.assertEqual(len(saved.extras), 2)
             self.assertEqual(saved.get_entry("sk:1:0:15:0")["source"], "sapiens2")
+
+    def test_rtm_pose_single_and_batch_flow(self):
+        from unittest import mock as umock
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        class FakeRtmService:
+            def __init__(self):
+                self.calls = []
+                self.stops = 0
+
+            def request(self, provider, payload, on_ok, on_err):
+                self.calls.append(provider)
+                points = [[21.0 + i, 11.0 + i * 0.5, 0.9] for i in range(17)]
+                if provider == "rtmo":
+                    on_ok({"image_size": [64, 64], "detections": [{"bbox": [200, 200, 230, 230], "keypoints": points, "score": 0.8}]})
+                else:
+                    on_ok(
+                        {
+                            "image_size": [64, 64],
+                            "instances": [
+                                {"id": inst["id"], "bbox": inst["bbox"], "keypoints": points}
+                                for inst in payload.get("instances", [])
+                            ],
+                        }
+                    )
+
+            def stop(self, silent=False):
+                self.stops += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                window.model_service.stop(silent=True)
+                fake = FakeRtmService()
+                window.model_service = fake
+                window.chkAutoRelease.setChecked(True)
+                window._run_rtm_pose_current("rtmo")
+                self.assertEqual(fake.calls, ["rtmo"])
+                self.assertTrue(any(entry.get("source") == "rtmo" for entry in window.project.extras.values()))
+                self.assertGreaterEqual(fake.stops, 1)  # single-frame auto-release
+
+                window._run_rtm_pose_current("rtmpose")
+                self.assertEqual(fake.calls[-1], "rtmpose")
+                self.assertTrue(any(entry.get("source") == "rtmpose" for entry in window.project.items.values()))
+
+                window._run_rtm_pose_current("rtmw")
+                self.assertTrue(any(entry.get("source") == "rtmw" for entry in window.project.items.values()))
+
+                fake.calls.clear()
+                options = {
+                    "start_frame": 0,
+                    "end_frame": 1,
+                    "cameras": [0],
+                    "run_rtmo": True,
+                    "run_rtmpose": True,
+                    "run_rtmw": True,
+                    "resume": False,
+                    "frame_step": 1,
+                }
+                with umock.patch.object(QMessageBox, "information", return_value=QMessageBox.Ok):
+                    self.assertTrue(window._start_batch(options))
+                self.app.processEvents()
+                self.assertIsNone(window._batch_job)
+                # Grouped by provider: all RTMO then RTMPose then RTMW; rtmpose/rtmw skip no-target tasks.
+                self.assertEqual(fake.calls.count("rtmo"), 2)
+                self.assertGreaterEqual(fake.calls.count("rtmpose"), 1)
+                self.assertGreaterEqual(fake.calls.count("rtmw"), 1)
+                first_rtmpose = fake.calls.index("rtmpose")
+                first_rtmw = fake.calls.index("rtmw")
+                self.assertLess(fake.calls.index("rtmo"), first_rtmpose)
+                self.assertLess(first_rtmpose, first_rtmw)
+                self.assertIn("RTMO", window.lblStatus.text() + "RTMO")
+                self.assertTrue(window.btnRtmPose.isEnabled())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
 
     def test_yolo_and_manual_edit_ui_flow(self):
         from unittest import mock as umock

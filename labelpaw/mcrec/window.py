@@ -13,7 +13,7 @@ import shutil
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -56,18 +56,30 @@ from .navigation import (
     first_camera_with_data,
     frame_has_raw_data,
 )
+from .gpu import check_vram_before_load
 from .prelabel import (
     apply_locateanything_result,
+    apply_rtmo_result,
     apply_sapiens2_result,
     apply_yolo_detect_result,
     apply_yolo_pose_result,
     categories_from_text,
+    prepare_rtmo_snapshot,
     prepare_sapiens2_request,
 )
 from .providers.model_config import load_model_settings, save_model_settings
 from .providers.process_client import ModelService
 from .runtime_dialog import ModelConfigDialog
 from .runtime_manager import RuntimeManager, default_data_dir
+from .runtime_tasks import RuntimeTaskController
+from .sources import (
+    SOURCE_META,
+    SOURCE_ORDER,
+    normalize_source,
+    source_color_hex,
+    source_label,
+    source_swatch_icon,
+)
 from .project import (
     KIND_OBJECT,
     KIND_SKELETON,
@@ -204,6 +216,17 @@ class McrecReviewWindow(QMainWindow):
         self.model_settings = load_model_settings()
         self.model_service = ModelService(lambda: self.model_settings, parent=self)
         self.runtime_manager = RuntimeManager(default_data_dir())
+        try:
+            self.runtime_manager.cleanup_stale()
+        except Exception:
+            pass
+        self.runtime_tasks = RuntimeTaskController(
+            self.runtime_manager,
+            lambda: self.model_settings,
+            self._apply_runtime_settings,
+            parent=self,
+        )
+        self._hidden_sources: set[str] = set()
 
         self.setWindowTitle("MCRec 多视角校对")
         icon = app_icon()
@@ -215,6 +238,11 @@ class McrecReviewWindow(QMainWindow):
         self._shortcuts()
         self.setStyleSheet(_WINDOW_QSS)
         self.model_service.statusChanged.connect(self._on_model_status)
+        self.runtime_tasks.progress.connect(self._on_runtime_task_progress)
+        self.runtime_tasks.busyChanged.connect(self._on_runtime_busy_changed)
+        self.runtime_tasks.succeeded.connect(self._on_runtime_task_succeeded)
+        self.runtime_tasks.failed.connect(self._on_runtime_task_failed)
+        self._load_source_visibility()
 
         settings = QSettings("LabelPaw", "LabelPaw")
         self._last_dir = str(settings.value("mcrec/last_dir", "") or "")
@@ -305,7 +333,8 @@ class McrecReviewWindow(QMainWindow):
         self.chkObject.setChecked(True)
         self.chkRejected = QCheckBox("已弃用")
         self.chkRawGhost = QCheckBox("原始对比")
-        self.chkRawGhost.setToolTip("修改过关键点的骨架（例如 Sapiens2 重标）在后层用灰色虚线显示 MCIS 原始关键点")
+        self.chkRawGhost.setChecked(True)
+        self.chkRawGhost.setToolTip("开启后，被 Sapiens2/RTM 修改过的骨架会在后层用原始 MCIS 方案的颜色虚线显示修改前的原始关键点，便于与原结果对比")
         row2.addWidget(self.chkSkeleton)
         row2.addWidget(self.chkObject)
         row2.addWidget(self.chkRejected)
@@ -335,6 +364,28 @@ class McrecReviewWindow(QMainWindow):
         data_row.addWidget(self.btnNextData)
         data_row.addWidget(self.lblDataState)
         data_row.addStretch(1)
+        self.btnSources = QToolButton()
+        self.btnSources.setText("方案可见 ▾")
+        self.btnSources.setPopupMode(QToolButton.InstantPopup)
+        self.btnSources.setToolTip("选择哪些来源/推理方案的结果可见：原始 MCIS、Sapiens2、RTMO、RTMPose、RTMW、LocateAnything3B、YOLO、人工新增")
+        self.source_menu = QMenu(self.btnSources)
+        self._source_actions = {}
+        for source_key in SOURCE_ORDER:
+            action = self.source_menu.addAction(source_swatch_icon(source_key), SOURCE_META[source_key][0])
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(self._on_sources_changed)
+            self._source_actions[source_key] = action
+        self.btnSources.setMenu(self.source_menu)
+        data_row.addWidget(self.btnSources)
+        self.chkAutoRelease = QCheckBox("单帧后释放显存")
+        auto_release_value = QSettings("LabelPaw", "LabelPaw").value("mcrec/auto_release_model", "true")
+        self.chkAutoRelease.setChecked(str(auto_release_value).lower() not in ("false", "0", "no", ""))
+        self.chkAutoRelease.setToolTip(
+            "单帧 AI 推理完成后自动卸载模型进程并释放显存（默认开启），避免长时间占用显存影响训练；\n"
+            "取消勾选后模型会保持加载，可在需要时点击“停止模型/释放显存”。"
+        )
+        data_row.addWidget(self.chkAutoRelease)
         outer.addLayout(data_row)
 
         # Row 3: AI pre-annotation
@@ -344,45 +395,71 @@ class McrecReviewWindow(QMainWindow):
         lbl_ai.setStyleSheet("color: #f8fafc; font-weight: 600;")
         lbl_ai.setToolTip("对当前帧当前相机运行模型，结果只作为待确认预标注写入，不覆盖已确认/已弃用目标。")
         self.btnSapiens = QPushButton("Sapiens2 重标本帧")
+        self.btnSapiens.setIcon(source_swatch_icon("sapiens2"))
+        self.btnSapiens.setIconSize(QSize(12, 12))
         self.btnSapiens.setToolTip(
-            "用 Sapiens2 对当前帧当前相机中“待确认”的骨架重新提取 COCO-17 关键点；\n"
-            "bbox 来自当前预标注框，结果覆盖关键点但保持待确认，已确认/已弃用目标会跳过。"
+            "用 Sapiens2 对当前帧当前相机中“待确认”的骨架重新提取 COCO-17 关键点（粉色骨架，与原始 MCIS 蓝色区分）；\n"
+            "bbox 来自当前预标注框，结果覆盖关键点但保持待确认，已确认/已弃用目标会跳过。\n"
+            "单帧推理完成后默认自动释放显存，不影响正在进行的训练。"
         )
         self.btnLocate = QPushButton("LocateAnything 检测本帧")
+        self.btnLocate.setIcon(source_swatch_icon("locateanything"))
+        self.btnLocate.setIconSize(QSize(12, 12))
         self.btnLocate.setToolTip(
-            "用 LocateAnything3B 对当前帧当前相机按查询类别找物体，结果作为新的待确认物体框加入；\n"
-            "重复运行会替换本工具上次添加且尚未确认的同类建议，已确认建议保留。"
+            "用 LocateAnything3B 对当前帧当前相机按查询类别找物体，结果作为紫色待确认物体框加入；\n"
+            "重复运行会替换本工具上次添加且尚未确认的同类建议，已确认建议与原始 MCIS 物体框会同时保留。\n"
+            "单帧推理完成后默认自动释放显存，不影响正在进行的训练。"
         )
         self.btnSapiens.setEnabled(False)
         self.btnBatchPrelabel = QPushButton("批量预标注...")
         self.btnBatchPrelabel.setToolTip(
-            "选择一个帧范围、相机和模型，后台依次运行 Sapiens2 / LocateAnything3B；\n"
-            "结果全部作为待确认预标注写入，可随时取消并保留已完成结果。"
+            "选择一个帧范围、相机和模型，后台依次运行 Sapiens2 / RTMO / RTMPose / RTMW / YOLO / LocateAnything3B；\n"
+            "结果全部作为待确认预标注写入，可随时取消并保留已完成结果；批量结束后自动卸载模型释放显存。"
         )
         self.btnYolo = QToolButton()
         self.btnYolo.setText("YOLO 预标注 ▾")
         self.btnYolo.setPopupMode(QToolButton.InstantPopup)
         self.btnYolo.setToolTip("使用模型配置中的 YOLO 检测/姿态权重预标注当前帧当前相机；结果作为待确认建议加入")
         yolo_menu = QMenu(self.btnYolo)
-        self.actYoloDetect = yolo_menu.addAction("YOLO 检测本帧")
-        self.actYoloPose = yolo_menu.addAction("YOLO 姿态本帧")
+        self.actYoloDetect = yolo_menu.addAction(source_swatch_icon("yolo_detect"), "YOLO 检测本帧")
+        self.actYoloPose = yolo_menu.addAction(source_swatch_icon("yolo_pose"), "YOLO 姿态本帧")
         self.btnYolo.setMenu(yolo_menu)
+        self.btnRtmPose = QToolButton()
+        self.btnRtmPose.setText("RTM 姿态本帧 ▾")
+        self.btnRtmPose.setPopupMode(QToolButton.InstantPopup)
+        self.btnRtmPose.setToolTip(
+            "使用 RTMO / RTMPose / RTMW 姿态模型重标当前帧当前相机的待确认骨架（CPU ONNX 推理，不占用训练显存）"
+        )
+        rtm_menu = QMenu(self.btnRtmPose)
+        self.actRtmo = rtm_menu.addAction(source_swatch_icon("rtmo"), "RTMO 重标本帧")
+        self.actRtmpose = rtm_menu.addAction(source_swatch_icon("rtmpose"), "RTMPose 重标本帧")
+        self.actRtmw = rtm_menu.addAction(source_swatch_icon("rtmw"), "RTMW 重标本帧")
+        self.btnRtmPose.setMenu(rtm_menu)
+        self.btnStopModel = QPushButton("停止模型/释放显存")
+        self.btnStopModel.setToolTip(
+            "停止当前加载的外部模型进程并释放显存（不关闭软件，不终止其他进程/训练任务）；\n"
+            "单帧推理后默认已自动释放，批量预标注请用进度窗口取消。"
+        )
+        self.btnStopModel.setEnabled(False)
         self.btnBatchPrelabel.setEnabled(False)
         self.btnYolo.setEnabled(False)
+        self.btnRtmPose.setEnabled(False)
         self.btnSapiens.setEnabled(False)
         self.btnLocate.setEnabled(False)
         self.editQuery = QLineEdit()
         self.editQuery.setPlaceholderText("person</c>box")
         self.editQuery.setToolTip("LocateAnything3B 查询类别，多个类别用 </c> 分隔（建议英文），例如 person</c>box</c>bag")
-        self.editQuery.setMinimumWidth(190)
-        self.editQuery.setMaximumWidth(320)
+        self.editQuery.setMinimumWidth(150)
+        self.editQuery.setMaximumWidth(240)
         self.editQuery.setText(str(QSettings("LabelPaw", "LabelPaw").value("mcrec/locate_query", "person</c>box") or "person</c>box"))
         self.editQuery.setEnabled(False)
         ai_row.addWidget(lbl_ai)
         ai_row.addWidget(self.btnSapiens)
         ai_row.addWidget(self.btnLocate)
         ai_row.addWidget(self.btnYolo)
+        ai_row.addWidget(self.btnRtmPose)
         ai_row.addWidget(self.btnBatchPrelabel)
+        ai_row.addWidget(self.btnStopModel)
         ai_row.addWidget(QLabel("查询:"))
         ai_row.addWidget(self.editQuery)
         lbl_ai_note = QLabel("仅当前相机本帧，结果需人工确认后才进入导出")
@@ -521,6 +598,11 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.boxDrawn.connect(self._on_box_drawn)
         self.actYoloDetect.triggered.connect(lambda: self._run_yolo_current("detect"))
         self.actYoloPose.triggered.connect(lambda: self._run_yolo_current("pose"))
+        self.actRtmo.triggered.connect(lambda: self._run_rtm_pose_current("rtmo"))
+        self.actRtmpose.triggered.connect(lambda: self._run_rtm_pose_current("rtmpose"))
+        self.actRtmw.triggered.connect(lambda: self._run_rtm_pose_current("rtmw"))
+        self.btnStopModel.clicked.connect(self._stop_current_model)
+        self.chkAutoRelease.toggled.connect(self._on_auto_release_toggled)
         self.btnAddBox.clicked.connect(self._begin_add_box)
         self.btnEditClass.clicked.connect(self._edit_selected_class)
         self.btnConfirm.clicked.connect(lambda: self._set_selected_status(STATUS_CONFIRMED))
@@ -808,12 +890,44 @@ class McrecReviewWindow(QMainWindow):
         self.btnNext.setEnabled(self.frame_index < self.session.total_frames - 1)
         self._syncing = False
 
+    def _load_source_visibility(self) -> None:
+        raw = str(QSettings("LabelPaw", "LabelPaw").value("mcrec/hidden_sources", "") or "")
+        hidden = {part.strip() for part in raw.split(",") if part.strip()}
+        self._hidden_sources = {key for key in hidden if key in self._source_actions}
+        for key, action in self._source_actions.items():
+            action.blockSignals(True)
+            action.setChecked(key not in self._hidden_sources)
+            action.blockSignals(False)
+        self._apply_source_visibility()
+
+    def _is_source_visible(self, source: Optional[str]) -> bool:
+        return normalize_source(source) not in self._hidden_sources
+
+    def _apply_source_visibility(self) -> None:
+        self.canvas.set_hidden_sources(self._hidden_sources)
+        show_ghost = self.chkRawGhost.isChecked() and self._is_source_visible("mcrec")
+        self.canvas.set_show_raw_ghost(show_ghost)
+
+    def _on_sources_changed(self, *_args) -> None:
+        hidden = {key for key, action in self._source_actions.items() if not action.isChecked()}
+        self._hidden_sources = hidden
+        QSettings("LabelPaw", "LabelPaw").setValue("mcrec/hidden_sources", ",".join(sorted(hidden)))
+        self._apply_source_visibility()
+        if self.selected_id:
+            item = self._item_by_id(self.selected_id)
+            if item is None or not self._visible_in_ui(item):
+                self._select_item(None)
+        self._refresh_list()
+
+    def _on_auto_release_toggled(self, checked: bool) -> None:
+        QSettings("LabelPaw", "LabelPaw").setValue("mcrec/auto_release_model", "true" if checked else "false")
+
     def _on_layers_changed(self, *_args) -> None:
         if self._syncing:
             return
         show_rejected = self.chkRejected.isChecked()
         self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), show_rejected)
-        self.canvas.set_show_raw_ghost(self.chkRawGhost.isChecked())
+        self._apply_source_visibility()
         if self.selected_id:
             item = self._item_by_id(self.selected_id)
             if item is None or not self._visible_in_ui(item):
@@ -849,7 +963,7 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.set_schema(self.schema)
         self.canvas.set_image(image)
         self.canvas.set_layers(self.chkSkeleton.isChecked(), self.chkObject.isChecked(), self.chkRejected.isChecked())
-        self.canvas.set_show_raw_ghost(self.chkRawGhost.isChecked())
+        self._apply_source_visibility()
         self.canvas.set_items(self.items)
         self.canvas.set_selected(self.selected_id)
         self._refresh_list()
@@ -881,6 +995,8 @@ class McrecReviewWindow(QMainWindow):
             return False
         if item.status == STATUS_REJECTED and not self.chkRejected.isChecked():
             return False
+        if not self._is_source_visible(item.source):
+            return False
         return True
 
     def _sorted_visible_items(self) -> list[ReviewItem]:
@@ -896,6 +1012,9 @@ class McrecReviewWindow(QMainWindow):
     @staticmethod
     def _list_text(item: ReviewItem) -> str:
         label = "骨架" if item.kind == KIND_SKELETON else "物体"
+        source_prefix = ""
+        if normalize_source(item.source) != "mcrec":
+            source_prefix = f"[{source_label(item.source)}] "
         if item.score is None:
             score_text = "VLM"
         elif item.kind == KIND_SKELETON:
@@ -906,15 +1025,13 @@ class McrecReviewWindow(QMainWindow):
         global_note = ""
         if item.kind == KIND_SKELETON and item.global_person_id is not None:
             global_note = f"  ·  全局#{item.global_person_id}"
-        return f"{label}  {item.title}{global_note}  ·  {score_text}  ·  {STATUS_LABELS.get(item.status, item.status)}{edited}"
+        return f"{source_prefix}{label}  {item.title}{global_note}  ·  {score_text}  ·  {STATUS_LABELS.get(item.status, item.status)}{edited}"
 
     @staticmethod
     def _list_color(item: ReviewItem) -> QColor:
-        if item.status == STATUS_CONFIRMED:
-            return QColor("#4ade80")
         if item.status == STATUS_REJECTED:
             return QColor("#94a3b8")
-        return QColor("#7dd3fc") if item.kind == KIND_SKELETON else QColor("#fbbf24")
+        return QColor(source_color_hex(item.source, item.kind))
 
     def _refresh_list(self) -> None:
         self._syncing = True
@@ -1016,12 +1133,7 @@ class McrecReviewWindow(QMainWindow):
             return
 
         status = STATUS_LABELS.get(item.status, item.status)
-        source_labels = {
-            "mcrec": "MCIS 原始结果",
-            "sapiens2": "Sapiens2",
-            "locateanything": "LocateAnything3B",
-        }
-        source_text = source_labels.get(item.source, item.source or "-")
+        source_text = source_label(item.source)
         lines = [
             f"已选：{item.title}（{item.id}）",
             f"状态：{status}    修改：{'是' if item.edited else '否'}    来源：{source_text}",
@@ -1286,6 +1398,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnSapiens.setEnabled(can_ai)
         self.btnLocate.setEnabled(can_ai)
         self.btnYolo.setEnabled(can_ai)
+        self.btnRtmPose.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
         self.btnAddBox.setEnabled(can_ai)
         self.btnFirstData.setEnabled(can_ai)
@@ -1295,6 +1408,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
         self.editQuery.setEnabled(can_ai)
         self.btnModelConfig.setEnabled(not self._ai_busy and not export_running)
+        self._update_model_service_controls()
 
     def _set_ai_busy(self, busy: bool) -> None:
         self._ai_busy = bool(busy)
@@ -1456,6 +1570,7 @@ class McrecReviewWindow(QMainWindow):
     # ---------- AI pre-annotation ----------
     def _on_model_status(self, text: str) -> None:
         self.lblStatus.setText(text)
+        self._update_model_service_controls()
 
     def _open_model_config(self) -> None:
         if self._ai_busy or self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
@@ -1465,6 +1580,7 @@ class McrecReviewWindow(QMainWindow):
             self.runtime_manager,
             self.model_settings,
             self._apply_runtime_settings,
+            controller=self.runtime_tasks,
             parent=self,
         )
         try:
@@ -1483,7 +1599,127 @@ class McrecReviewWindow(QMainWindow):
             QMessageBox.warning(self, "保存模型配置失败", str(exc))
             return
         self._refresh_action_buttons()
+        self._update_model_service_controls()
         self.lblStatus.setText("模型配置已更新并保存到 runs/mcrec_models.json")
+
+    # ---------- background runtime tasks ----------
+    def _runtime_button_default_tooltip(self) -> str:
+        return "下载/安装/卸载模型，或为每个模型选择本地权重（运行环境自动管理，无需手动配置）"
+
+    def _on_runtime_task_progress(self, done: int, total: int, message: str) -> None:
+        self.lblStatus.setText(f"后台模型任务：{message}")
+        button = getattr(self, "btnModelConfig", None)
+        if button is not None and self.runtime_tasks.is_busy():
+            pct = self.runtime_tasks.progress_percent()
+            button.setText(f"模型配置（{pct}%）")
+            button.setToolTip(
+                f"后台任务进行中：{message}\n点击打开模型配置查看进度或取消（关闭弹窗不会中断任务）"
+            )
+
+    def _on_runtime_busy_changed(self, busy: bool) -> None:
+        button = getattr(self, "btnModelConfig", None)
+        if button is None:
+            return
+        if busy:
+            button.setText("模型配置（任务中）")
+            last_message = self.runtime_tasks.last_progress()[2]
+            button.setToolTip(
+                f"后台任务进行中：{last_message or self.runtime_tasks.current_title()}\n"
+                "点击打开模型配置查看进度或取消（关闭弹窗不会中断任务）"
+            )
+        else:
+            button.setText("模型配置")
+            button.setToolTip(self._runtime_button_default_tooltip())
+
+    def _on_runtime_task_succeeded(self, action: str, result) -> None:
+        title = ""
+        if isinstance(result, dict):
+            title = str(result.get("title") or "")
+        if action == "install_bundle":
+            message = f"后台模型任务完成：{title or '模型'} 已安装并通过自检"
+        elif action == "install_base":
+            message = "后台模型任务完成：共享运行环境已安装"
+        elif action == "install_addon":
+            message = "后台模型任务完成：RTM 姿态运行组件已安装"
+        elif action == "uninstall_bundle":
+            message = "后台模型任务完成：模型已卸载"
+        elif action == "uninstall_base":
+            message = "后台模型任务完成：共享运行环境已卸载"
+        else:
+            message = "后台模型任务完成"
+        self.lblStatus.setText(message)
+        self._update_model_service_controls()
+
+    def _on_runtime_task_failed(self, action: str, message: str) -> None:
+        first_line = (message or "").splitlines()[0] if message else "未知错误"
+        self.lblStatus.setText(f"后台模型任务失败/取消：{first_line}")
+
+    # ---------- model service / GPU protection ----------
+    def _update_model_service_controls(self) -> None:
+        button = getattr(self, "btnStopModel", None)
+        if button is None or self.model_service is None:
+            return
+        active_fn = getattr(self.model_service, "active_provider", None)
+        active = bool(active_fn()) if active_fn is not None else False
+        batch_active = self._batch_job is not None and self._batch_job.is_active()
+        button.setEnabled(bool(active and not batch_active))
+        if active:
+            provider = active_fn() or ""
+            label = ModelService._provider_label(provider)
+            button.setToolTip(
+                f"当前已加载 {label}。点击立即停止模型进程并释放显存（不关闭软件，不影响其他训练任务）。\n"
+                "单帧推理后若勾选“单帧后释放显存”会自动执行同样操作。"
+            )
+        else:
+            button.setToolTip(
+                "停止当前加载的外部模型进程并释放显存（不关闭软件，不终止其他进程/训练任务）；\n"
+                "单帧推理后默认已自动释放，批量预标注请用进度窗口取消。"
+            )
+
+    def _stop_current_model(self) -> None:
+        if self._batch_job is not None and self._batch_job.is_active():
+            self.lblStatus.setText("批量预标注运行中：请在批量进度窗口点击“取消”，会停止模型并保存已完成结果。")
+            return
+        if self.model_service is not None:
+            self.model_service.stop(silent=True)
+        if self._ai_busy:
+            self._set_ai_busy(False)
+        self._update_model_service_controls()
+        self.lblStatus.setText("已停止模型服务并释放显存（未关闭软件，不影响其他训练任务）")
+
+    def _maybe_auto_release_model(self) -> None:
+        chk = getattr(self, "chkAutoRelease", None)
+        if chk is not None and chk.isChecked() and self.model_service is not None:
+            self.model_service.stop(silent=True)
+        self._update_model_service_controls()
+
+    def _ensure_gpu_budget(self, provider: str) -> bool:
+        if self.model_service is not None:
+            active_fn = getattr(self.model_service, "active_provider", None)
+            if active_fn is None:
+                return True  # test doubles / non-managed services
+            active = active_fn()
+            if active == provider:
+                return True
+            if active is not None:
+                self.model_service.stop(silent=True)
+                self._update_model_service_controls()
+        warning = check_vram_before_load(self.model_settings.device or "cuda:0", provider)
+        if warning:
+            self.lblStatus.setText("当前显存余量不足，已取消启动 GPU 模型以保护训练任务；可改用 RTMO/RTMPose/RTMW（CPU）模型。")
+            QMessageBox.warning(self, "显存保护", warning)
+            return False
+        return True
+
+    @staticmethod
+    def _oom_hint(message: str) -> str:
+        lower = (message or "").lower()
+        if "out of memory" in lower or "cuda error: out of memory" in lower or "cuda oom" in lower:
+            return (
+                message
+                + "\n\n模型进程已退出，不会影响其他训练任务；可释放显存后重试，或改用 CPU 运行的 RTMO/RTMPose/RTMW 姿态模型。"
+            )
+        return message
 
     def _parse_locate_categories(self, raw: str) -> list[str]:
         return categories_from_text(raw)
@@ -1502,6 +1738,8 @@ class McrecReviewWindow(QMainWindow):
         image_path = self.session.image_path(self.cam_id, self.frame_index)
         if not os.path.isfile(image_path):
             QMessageBox.warning(self, "Sapiens2 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        if not self._ensure_gpu_budget("sapiens2"):
             return
         frame_index, cam_id = self.frame_index, self.cam_id
         payload = {"image_path": image_path, "instances": instances}
@@ -1529,10 +1767,11 @@ class McrecReviewWindow(QMainWindow):
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
         self._set_ai_busy(False)
-        message = f"Sapiens2 已重标 {applied} 个待确认骨架，请人工校对后确认"
+        message = f"Sapiens2 已重标 {applied} 个待确认骨架（粉色），请人工校对后确认"
         if skipped:
             message += f"（跳过已确认/已弃用 {skipped} 个）"
         self.lblStatus.setText(message)
+        self._maybe_auto_release_model()
 
     def _run_locateanything_current(self) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
@@ -1544,6 +1783,8 @@ class McrecReviewWindow(QMainWindow):
         image_path = self.session.image_path(self.cam_id, self.frame_index)
         if not os.path.isfile(image_path):
             QMessageBox.warning(self, "LocateAnything3B 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        if not self._ensure_gpu_budget("locateanything"):
             return
         QSettings("LabelPaw", "LabelPaw").setValue("mcrec/locate_query", self.editQuery.text().strip())
         frame_index, cam_id = self.frame_index, self.cam_id
@@ -1571,11 +1812,12 @@ class McrecReviewWindow(QMainWindow):
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
             self._reload_view(keep_selection=True)
-        message = f"LocateAnything3B 已添加 {added} 个物体建议（待确认）"
+        message = f"LocateAnything3B 已添加 {added} 个物体建议（紫色，待确认）"
         if removed:
             message += f"，替换旧待确认建议 {removed} 个"
         self.lblStatus.setText(message)
         self._set_ai_busy(False)
+        self._maybe_auto_release_model()
 
     def _run_yolo_current(self, task: str) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
@@ -1585,6 +1827,8 @@ class McrecReviewWindow(QMainWindow):
         image_path = self.session.image_path(self.cam_id, self.frame_index)
         if not os.path.isfile(image_path):
             QMessageBox.warning(self, f"{task_label} 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        if not self._ensure_gpu_budget(provider):
             return
         frame_index, cam_id = self.frame_index, self.cam_id
         payload = {"image_path": image_path}
@@ -1625,11 +1869,94 @@ class McrecReviewWindow(QMainWindow):
             message += f"，跳过无效 {skipped} 个"
         self.lblStatus.setText(message)
         self._set_ai_busy(False)
+        self._maybe_auto_release_model()
+
+    def _run_rtm_pose_current(self, provider: str) -> None:
+        if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            return
+        provider_label = {"rtmo": "RTMO", "rtmpose": "RTMPose", "rtmw": "RTMW"}.get(provider, provider)
+        image_path = self.session.image_path(self.cam_id, self.frame_index)
+        if not os.path.isfile(image_path):
+            QMessageBox.warning(self, f"{provider_label} 预标注", f"当前相机帧图像不存在:\n{image_path}")
+            return
+        if provider == "rtmo":
+            snapshot = prepare_rtmo_snapshot(self.items, self.project)
+            payload = {"image_path": image_path}
+            busy_text = "正在请求 RTMO 检测并重标当前帧当前相机（CPU 推理，不占显存）..."
+        else:
+            instances, snapshot = prepare_sapiens2_request(self.items, self.project)
+            if not instances:
+                QMessageBox.information(
+                    self,
+                    f"{provider_label} 预标注",
+                    "当前相机本帧没有“待确认”的骨架目标。已确认或已弃用的目标不会被覆盖。",
+                )
+                return
+            payload = {"image_path": image_path, "instances": instances}
+            busy_text = f"正在请求 {provider_label} 重标当前帧当前相机（CPU 推理，不占显存）..."
+        frame_index, cam_id = self.frame_index, self.cam_id
+        self._set_ai_busy(True)
+        self.lblStatus.setText(busy_text)
+        try:
+            if provider == "rtmo":
+                callback = lambda result: self._apply_rtmo_result(snapshot, result, frame_index, cam_id)
+            else:
+                callback = lambda result: self._apply_rtm_pose_result(provider, snapshot, result, frame_index, cam_id)
+            self.model_service.request(
+                provider,
+                payload,
+                callback,
+                lambda message: self._on_ai_failed(f"{provider_label} 预标注", message),
+            )
+        except Exception as exc:
+            self._set_ai_busy(False)
+            QMessageBox.warning(self, f"无法启动 {provider_label}", str(exc))
+
+    def _apply_rtm_pose_result(self, provider: str, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
+        provider_label = {"rtmpose": "RTMPose", "rtmw": "RTMW"}.get(provider, provider)
+        try:
+            applied, skipped = apply_sapiens2_result(self.project, snapshot, result, source=provider)
+        except ValueError as exc:
+            self._on_ai_failed(f"{provider_label} 预标注", str(exc))
+            return
+        if applied:
+            self._save_project()
+        if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
+            self._reload_view(keep_selection=True)
+        self._set_ai_busy(False)
+        message = f"{provider_label} 已重标 {applied} 个待确认骨架，请人工校对后确认"
+        if skipped:
+            message += f"（跳过已确认/已弃用 {skipped} 个）"
+        self.lblStatus.setText(message)
+        self._maybe_auto_release_model()
+
+    def _apply_rtmo_result(self, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
+        try:
+            updated, added, removed, skipped = apply_rtmo_result(
+                self.project, snapshot, result, frame_index, cam_id
+            )
+        except ValueError as exc:
+            self._on_ai_failed("RTMO 预标注", str(exc))
+            return
+        if updated or added or removed:
+            self._save_project()
+        if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
+            self._reload_view(keep_selection=True)
+        self._set_ai_busy(False)
+        message = f"RTMO 已重标 {updated} 个待确认骨架，新增 {added} 个骨架建议（待确认）"
+        if removed:
+            message += f"，替换旧 RTMO 建议 {removed} 个"
+        if skipped:
+            message += f"（跳过已确认/已弃用 {skipped} 个）"
+        self.lblStatus.setText(message)
+        self._maybe_auto_release_model()
 
     def _on_ai_failed(self, title: str, message: str) -> None:
         self._set_ai_busy(False)
-        self.lblStatus.setText(f"{title}失败: {message}")
-        QMessageBox.warning(self, f"{title}失败", message)
+        friendly = self._oom_hint(message)
+        self.lblStatus.setText(f"{title}失败: {friendly.splitlines()[0]}")
+        QMessageBox.warning(self, f"{title}失败", friendly)
+        self._maybe_auto_release_model()
 
     def _open_dtw_dialog(self) -> None:
         if self.session is None or self.project is None or self._ai_busy:
@@ -1658,6 +1985,7 @@ class McrecReviewWindow(QMainWindow):
             return
         settings = self.model_settings
         yolo_python_ok = bool(settings.yolo_python and os.path.isfile(settings.yolo_python))
+        rtm_python_ok = bool(getattr(settings, "rtm_python", "") and os.path.isfile(settings.rtm_python))
         dialog = BatchPrelabelDialog(
             self.session.total_frames,
             self.frame_index,
@@ -1665,6 +1993,9 @@ class McrecReviewWindow(QMainWindow):
             default_query=self.editQuery.text(),
             yolo_detect_available=bool(yolo_python_ok and settings.yolo_detect_weights and os.path.isfile(settings.yolo_detect_weights)),
             yolo_pose_available=bool(yolo_python_ok and settings.yolo_pose_weights and os.path.isfile(settings.yolo_pose_weights)),
+            rtmo_available=bool(rtm_python_ok and getattr(settings, "rtmo_model_path", "") and os.path.isfile(settings.rtmo_model_path)),
+            rtmpose_available=bool(rtm_python_ok and getattr(settings, "rtmpose_model_path", "") and os.path.isfile(settings.rtmpose_model_path)),
+            rtmw_available=bool(rtm_python_ok and getattr(settings, "rtmw_model_path", "") and os.path.isfile(settings.rtmw_model_path)),
             parent=self,
         )
         if dialog.exec() != QDialog.Accepted:
@@ -1765,10 +2096,17 @@ class McrecReviewWindow(QMainWindow):
         if self._batch_job is None:
             return
         self._cleanup_batch_ui()
+        self.model_service.stop(silent=True)
+        self._update_model_service_controls()
         if self.session is not None:
             self._reload_view(keep_selection=True)
+        rtm_updated = (
+            int(summary.get("rtmo_updated", 0))
+            + int(summary.get("rtmpose_applied", 0))
+            + int(summary.get("rtmw_applied", 0))
+        )
         self.lblStatus.setText(
-            f"批量预标注完成: 更新骨架 {summary['sapiens_applied']} 个，添加物体 {summary['locate_added']} 个（均为待确认，已完成结果已保存）"
+            f"批量预标注完成: 更新骨架 {summary['sapiens_applied'] + rtm_updated} 个，添加物体 {summary['locate_added']} 个（均为待确认，已完成结果已保存；已释放模型/显存）"
         )
         QMessageBox.information(self, "批量预标注完成", self._format_batch_summary(summary))
 
@@ -1778,6 +2116,8 @@ class McrecReviewWindow(QMainWindow):
             return
         summary = job.summary()
         self._cleanup_batch_ui()
+        self.model_service.stop(silent=True)
+        self._update_model_service_controls()
         self._save_project()
         if self.session is not None:
             self._reload_view(keep_selection=True)
@@ -1796,12 +2136,18 @@ class McrecReviewWindow(QMainWindow):
         job.cancel()
         self.model_service.stop(silent=True)
         self._cleanup_batch_ui()
+        self._update_model_service_controls()
         self._save_project()
         if self.session is not None:
             self._reload_view(keep_selection=True)
+        rtm_updated = (
+            int(summary.get("rtmo_updated", 0))
+            + int(summary.get("rtmpose_applied", 0))
+            + int(summary.get("rtmw_applied", 0))
+        )
         self.lblStatus.setText(
             f"批量预标注已取消: 完成 {summary['completed']}/{summary['total_tasks']}，"
-            f"更新骨架 {summary['sapiens_applied']} 个，添加物体 {summary['locate_added']} 个；已完成结果已保存"
+            f"更新骨架 {summary['sapiens_applied'] + rtm_updated} 个，添加物体 {summary['locate_added']} 个；已完成结果已保存，模型已释放"
         )
 
     @staticmethod
@@ -1823,6 +2169,15 @@ class McrecReviewWindow(QMainWindow):
             if summary.get("skipped_no_target"):
                 text += f"，无待确认骨架跳过 {summary['skipped_no_target']} 个相机帧"
             lines.append(text)
+        if summary.get("run_rtmo"):
+            lines.append(
+                f"RTMO: 重标骨架 {summary.get('rtmo_updated', 0)} 个，新增骨架建议 {summary.get('rtmo_added', 0)} 个，"
+                f"替换旧建议 {summary.get('rtmo_removed', 0)} 个"
+            )
+        if summary.get("run_rtmpose"):
+            lines.append(f"RTMPose: 重标 {summary.get('rtmpose_applied', 0)} 个待确认骨架")
+        if summary.get("run_rtmw"):
+            lines.append(f"RTMW: 重标 {summary.get('rtmw_applied', 0)} 个待确认骨架")
         if summary.get("run_yolo_detect"):
             lines.append(
                 f"YOLO 检测: 添加 {summary.get('yolo_detect_added', 0)} 个物体建议，"
@@ -1882,6 +2237,18 @@ class McrecReviewWindow(QMainWindow):
             QMessageBox.information(self, "正在导出", "导出任务尚未完成，请等待导出结束后再关闭窗口。")
             event.ignore()
             return
+        if self.runtime_tasks.is_busy():
+            if QMessageBox.question(
+                self,
+                "后台模型任务进行中",
+                f"后台模型任务（{self.runtime_tasks.current_title() or '模型任务'}）仍在进行。\n"
+                "退出软件将取消该任务并清理临时文件，是否继续退出？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.runtime_tasks.wait_for_stop(6000)
         if self.model_service is not None:
             self.model_service.stop(silent=True)
         if self.project is not None:

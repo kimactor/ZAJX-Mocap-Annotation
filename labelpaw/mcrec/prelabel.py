@@ -52,14 +52,17 @@ def _clean_keypoints(raw_points) -> list[Optional[list[float]]]:
     return clean
 
 
-def apply_sapiens2_result(project: OverlayProject, snapshot: dict, result) -> tuple[int, int]:
-    """Apply Sapiens2 keypoints to pending skeletons only.
+def apply_sapiens2_result(
+    project: OverlayProject, snapshot: dict, result, source: str = "sapiens2"
+) -> tuple[int, int]:
+    """Apply top-down pose keypoints to pending skeletons only.
 
-    Returns ``(applied, skipped)``. Confirmed, rejected or already-removed
-    targets are skipped so human decisions are never overwritten.
+    Also used for RTMPose / RTMW workers via ``source``. Returns
+    ``(applied, skipped)``. Confirmed, rejected or already-removed targets are
+    skipped so human decisions are never overwritten.
     """
     if not isinstance(result, dict):
-        raise ValueError("Sapiens2 返回格式无效")
+        raise ValueError("姿态模型返回格式无效")
     instances = result.get("instances") or []
     applied = 0
     skipped = 0
@@ -95,10 +98,142 @@ def apply_sapiens2_result(project: OverlayProject, snapshot: dict, result) -> tu
             info["bbox"],
             clean_points,
             raw_has_keypoints=True,
-            source="sapiens2",
+            source=source,
         )
         applied += 1
     return applied, skipped
+
+
+def prepare_rtmo_snapshot(
+    items: list[ReviewItem], project: Optional[OverlayProject] = None
+) -> dict[str, dict]:
+    """Snapshot pending raw skeleton targets for matching RTMO detections."""
+    snapshot: dict[str, dict] = {}
+    for item in items:
+        if item.kind != KIND_SKELETON or item.status != STATUS_PENDING or item.is_extra:
+            continue
+        bbox = [float(v) for v in item.bbox[:4]]
+        snapshot[item.id] = {
+            "bbox": list(bbox),
+            "raw_bbox": list(item.raw_bbox[:4]),
+            "raw_keypoints": copy.deepcopy(item.raw_keypoints),
+            "is_extra": False,
+            "rev": project.item_revision(item.id) if project is not None else None,
+        }
+    return snapshot
+
+
+def _bbox_iou(a: list[float], b: list[float]) -> float:
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    inter = (x2 - x1) * (y2 - y1)
+    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def apply_rtmo_result(
+    project: OverlayProject,
+    snapshot: dict,
+    result,
+    frame_index: int,
+    cam_id: int,
+) -> tuple[int, int, int, int]:
+    """Apply RTMO one-stage detections.
+
+    Detections matching pending raw skeletons update those skeletons (source
+    ``rtmo``); unmatched detections become new pending skeleton extras.
+    Returns ``(updated, added_extras, removed_old_extras, skipped_targets)``.
+    """
+    if not isinstance(result, dict):
+        raise ValueError("RTMO 返回格式无效")
+    removed = project.remove_extras(frame_index, cam_id, source="rtmo", keep_confirmed=True, kind=KIND_SKELETON)
+    detections: list[tuple[list[float], list[Optional[list[float]]], Optional[float]]] = []
+    for det in result.get("detections") or []:
+        if not isinstance(det, dict):
+            continue
+        bbox = _normalize_box(det.get("bbox"))
+        if bbox is None:
+            continue
+        clean_box = _clean_keypoints(det.get("keypoints") or [])
+        clean_box = pad_keypoints(clean_box, 17)[:17]
+        if not any(p is not None and float(p[2]) > 0 for p in clean_box):
+            continue
+        detections.append((bbox, clean_box, _optional_score(det.get("score"))))
+
+    used: set[int] = set()
+    updated = 0
+    skipped = 0
+    for obs_id, info in snapshot.items():
+        if project.get_status(obs_id) != STATUS_PENDING:
+            skipped += 1
+            continue
+        snapshot_rev = info.get("rev")
+        if snapshot_rev is not None and project.item_revision(obs_id) != snapshot_rev:
+            skipped += 1
+            continue
+        target_bbox = info["bbox"]
+        best_index = -1
+        best_iou = 0.0
+        for index, (det_bbox, _kp, _score) in enumerate(detections):
+            if index in used:
+                continue
+            iou = _bbox_iou(target_bbox, det_bbox)
+            if iou > best_iou:
+                best_iou = iou
+                best_index = index
+        if best_index < 0 or best_iou < 0.2:
+            # Fallback: unmatched target with similar center inside box.
+            tx = (target_bbox[0] + target_bbox[2]) * 0.5
+            ty = (target_bbox[1] + target_bbox[3]) * 0.5
+            for index, (det_bbox, _kp, _score) in enumerate(detections):
+                if index in used:
+                    continue
+                if det_bbox[0] <= tx <= det_bbox[2] and det_bbox[1] <= ty <= det_bbox[3]:
+                    best_index = index
+                    break
+        if best_index < 0:
+            continue
+        used.add(best_index)
+        _det_bbox, clean_points, _score = detections[best_index]
+        raw_for_compare = pad_keypoints(info["raw_keypoints"], len(clean_points))
+        project.apply_geometry(
+            obs_id,
+            info["raw_bbox"],
+            raw_for_compare,
+            info["bbox"],
+            clean_points,
+            raw_has_keypoints=True,
+            source="rtmo",
+        )
+        updated += 1
+
+    added = 0
+    for index, (det_bbox, clean_points, det_score) in enumerate(detections):
+        if index in used:
+            continue
+        valid_scores = [float(p[2]) for p in clean_points if p is not None and float(p[2]) > 0]
+        score = det_score if det_score is not None else (sum(valid_scores) / len(valid_scores) if valid_scores else None)
+        seq = int(project.data.get("next_extra_seq", 1))
+        project.add_extra(
+            KIND_SKELETON,
+            frame_index,
+            cam_id,
+            det_bbox,
+            keypoints=clean_points,
+            label=0,
+            label_name="person",
+            score=score,
+            source="rtmo",
+            title=f"person RTMO #{seq}",
+        )
+        added += 1
+    return updated, added, removed, skipped
 
 
 def _normalize_box(raw_bbox) -> Optional[list[float]]:

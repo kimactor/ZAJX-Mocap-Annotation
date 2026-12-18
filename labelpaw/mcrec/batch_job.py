@@ -10,9 +10,11 @@ from PySide6.QtCore import QObject, Signal
 
 from .prelabel import (
     apply_locateanything_result,
+    apply_rtmo_result,
     apply_sapiens2_result,
     apply_yolo_detect_result,
     apply_yolo_pose_result,
+    prepare_rtmo_snapshot,
     prepare_sapiens2_request,
 )
 from .project import OverlayProject, items_for_camera
@@ -21,6 +23,9 @@ from .session import MCRecSession
 SAVE_EVERY = 10
 TASK_LABELS = {
     "sapiens2": "Sapiens2",
+    "rtmo": "RTMO",
+    "rtmpose": "RTMPose",
+    "rtmw": "RTMW",
     "yolo_pose": "YOLO 姿态",
     "yolo_detect": "YOLO 检测",
     "locateanything": "LocateAnything3B",
@@ -51,6 +56,9 @@ class BatchPrelabelJob(QObject):
         self.frame_step = max(1, int(options.get("frame_step", 1)))
         self.cameras = [int(c) for c in options["cameras"]]
         self.run_sapiens2 = bool(options.get("run_sapiens2", False))
+        self.run_rtmo = bool(options.get("run_rtmo", False))
+        self.run_rtmpose = bool(options.get("run_rtmpose", False))
+        self.run_rtmw = bool(options.get("run_rtmw", False))
         self.run_locate = bool(options.get("run_locate", False))
         self.run_yolo_detect = bool(options.get("run_yolo_detect", False))
         self.run_yolo_pose = bool(options.get("run_yolo_pose", False))
@@ -61,7 +69,17 @@ class BatchPrelabelJob(QObject):
             raise ValueError("帧范围无效")
         if not self.cameras:
             raise ValueError("未选择相机")
-        if not any((self.run_sapiens2, self.run_locate, self.run_yolo_detect, self.run_yolo_pose)):
+        if not any(
+            (
+                self.run_sapiens2,
+                self.run_rtmo,
+                self.run_rtmpose,
+                self.run_rtmw,
+                self.run_locate,
+                self.run_yolo_detect,
+                self.run_yolo_pose,
+            )
+        ):
             raise ValueError("未选择要运行的模型")
         if self.run_locate and not self.categories:
             raise ValueError("LocateAnything3B 查询类别为空")
@@ -71,6 +89,9 @@ class BatchPrelabelJob(QObject):
         self.tasks: list[tuple[str, int, int]] = []
         provider_order = [
             (self.run_sapiens2, "sapiens2"),
+            (self.run_rtmo, "rtmo"),
+            (self.run_rtmpose, "rtmpose"),
+            (self.run_rtmw, "rtmw"),
             (self.run_yolo_pose, "yolo_pose"),
             (self.run_yolo_detect, "yolo_detect"),
             (self.run_locate, "locateanything"),
@@ -102,6 +123,14 @@ class BatchPrelabelJob(QObject):
         self.started_at = 0.0
         self.sapiens_applied = 0
         self.sapiens_skipped = 0
+        self.rtmo_updated = 0
+        self.rtmo_added = 0
+        self.rtmo_removed = 0
+        self.rtmo_skipped = 0
+        self.rtmpose_applied = 0
+        self.rtmpose_skipped = 0
+        self.rtmw_applied = 0
+        self.rtmw_skipped = 0
         self.skipped_no_target = 0
         self.skipped_missing_image = 0
         self.locate_requests_ok = 0
@@ -143,7 +172,7 @@ class BatchPrelabelJob(QObject):
                 continue
 
             frame = self.session.load_frame(frame_index)
-            if provider == "sapiens2":
+            if provider in ("sapiens2", "rtmpose", "rtmw"):
                 items = items_for_camera(frame, cam_id, self.project)
                 instances, snapshot = prepare_sapiens2_request(items, self.project)
                 if not instances:
@@ -157,6 +186,15 @@ class BatchPrelabelJob(QObject):
                     "cam_id": cam_id,
                     "snapshot": snapshot,
                 }
+            elif provider == "rtmo":
+                items = items_for_camera(frame, cam_id, self.project)
+                payload = {"image_path": image_path}
+                current = {
+                    "provider": provider,
+                    "frame_index": frame_index,
+                    "cam_id": cam_id,
+                    "snapshot": prepare_rtmo_snapshot(items, self.project),
+                }
             elif provider in ("yolo_detect", "yolo_pose"):
                 payload = {"image_path": image_path}
                 current = {"provider": provider, "frame_index": frame_index, "cam_id": cam_id}
@@ -166,11 +204,13 @@ class BatchPrelabelJob(QObject):
 
             self._current = current
             label = TASK_LABELS.get(provider, provider)
+            rtm_total = self.rtmo_updated + self.rtmo_added + self.rtmpose_applied + self.rtmw_applied
             self.progress.emit(
                 self.completed,
                 self.total_tasks,
                 f"正在处理 帧 {frame_index} cam {cam_id} · {label}（{self.completed + 1}/{self.total_tasks}）\n"
-                f"累计：Sapiens2 更新 {self.sapiens_applied} 骨架 · YOLO 添加 {self.yolo_pose_added} 骨架/{self.yolo_detect_added} 物体 · LocateAnything 添加 {self.locate_added} 物体",
+                f"累计：Sapiens2 更新 {self.sapiens_applied} 骨架 · RTM 更新/新增 {rtm_total} 骨架 · "
+                f"YOLO 添加 {self.yolo_pose_added} 骨架/{self.yolo_detect_added} 物体 · LocateAnything 添加 {self.locate_added} 物体",
             )
             try:
                 self.model_service.request(provider, payload, self._on_request_ok, self._on_request_error)
@@ -185,9 +225,11 @@ class BatchPrelabelJob(QObject):
     def _mark_done(self, frame_index: int, cam_id: int, provider: str, note: str) -> None:
         self.completed += 1
         label = TASK_LABELS.get(provider, provider)
+        rtm_total = self.rtmo_updated + self.rtmo_added + self.rtmpose_applied + self.rtmw_applied
         message = (
             f"已完成 帧 {frame_index} cam {cam_id} · {label}{note}（{self.completed}/{self.total_tasks}）\n"
-            f"累计：Sapiens2 更新 {self.sapiens_applied} 骨架 · YOLO 添加 {self.yolo_pose_added} 骨架/{self.yolo_detect_added} 物体 · LocateAnything 添加 {self.locate_added} 物体"
+            f"累计：Sapiens2 更新 {self.sapiens_applied} 骨架 · RTM 更新/新增 {rtm_total} 骨架 · "
+            f"YOLO 添加 {self.yolo_pose_added} 骨架/{self.yolo_detect_added} 物体 · LocateAnything 添加 {self.locate_added} 物体"
         )
         self._emit_progress(message)
         self._maybe_save()
@@ -214,6 +256,28 @@ class BatchPrelabelJob(QObject):
                 note = ""
                 if skipped and not applied:
                     note = "（目标已确认/已弃用，跳过）"
+            elif provider in ("rtmpose", "rtmw"):
+                applied, skipped = apply_sapiens2_result(self.project, current["snapshot"], result, source=provider)
+                if provider == "rtmpose":
+                    self.rtmpose_applied += applied
+                    self.rtmpose_skipped += skipped
+                else:
+                    self.rtmw_applied += applied
+                    self.rtmw_skipped += skipped
+                changed = applied > 0
+                note = ""
+                if skipped and not applied:
+                    note = "（目标已确认/已弃用，跳过）"
+            elif provider == "rtmo":
+                updated, added, removed, skipped = apply_rtmo_result(
+                    self.project, current["snapshot"], result, frame_index, cam_id
+                )
+                self.rtmo_updated += updated
+                self.rtmo_added += added
+                self.rtmo_removed += removed
+                self.rtmo_skipped += skipped
+                changed = updated > 0 or added > 0 or removed > 0
+                note = f"（重标 {updated}，新增 {added}" + (f"，替换 {removed} 个旧建议" if removed else "") + "）"
             elif provider == "yolo_detect":
                 added, removed = apply_yolo_detect_result(self.project, result, frame_index, cam_id)
                 self.yolo_detect_added += added
@@ -271,6 +335,9 @@ class BatchPrelabelJob(QObject):
             "frame_step": self.frame_step,
             "cameras": list(self.cameras),
             "run_sapiens2": self.run_sapiens2,
+            "run_rtmo": self.run_rtmo,
+            "run_rtmpose": self.run_rtmpose,
+            "run_rtmw": self.run_rtmw,
             "run_locate": self.run_locate,
             "run_yolo_detect": self.run_yolo_detect,
             "run_yolo_pose": self.run_yolo_pose,
@@ -280,6 +347,14 @@ class BatchPrelabelJob(QObject):
             "completed": self.completed,
             "sapiens_applied": self.sapiens_applied,
             "sapiens_skipped": self.sapiens_skipped,
+            "rtmo_updated": self.rtmo_updated,
+            "rtmo_added": self.rtmo_added,
+            "rtmo_removed": self.rtmo_removed,
+            "rtmo_skipped": self.rtmo_skipped,
+            "rtmpose_applied": self.rtmpose_applied,
+            "rtmpose_skipped": self.rtmpose_skipped,
+            "rtmw_applied": self.rtmw_applied,
+            "rtmw_skipped": self.rtmw_skipped,
             "skipped_no_target": self.skipped_no_target,
             "skipped_missing_image": self.skipped_missing_image,
             "locate_requests_ok": self.locate_requests_ok,

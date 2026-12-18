@@ -24,6 +24,7 @@ from .project import (
     ReviewItem,
 )
 from .skeletons import SkeletonSchema
+from .sources import REJECTED_COLOR, normalize_source, source_color_hex, source_label
 
 HANDLE_RADIUS_PX = 8.0
 CORNER_RADIUS_PX = 6.0
@@ -49,6 +50,7 @@ class FrameCanvas(QWidget):
         self._show_objects = True
         self._show_rejected = False
         self._show_raw_ghost = False
+        self._hidden_sources: set[str] = set()
         self._placing_joint: Optional[tuple[str, int]] = None
         self._drag: Optional[dict] = None
         self._box_mode = False
@@ -96,6 +98,10 @@ class FrameCanvas(QWidget):
 
     def set_show_raw_ghost(self, enabled: bool) -> None:
         self._show_raw_ghost = bool(enabled)
+        self.update()
+
+    def set_hidden_sources(self, hidden_sources) -> None:
+        self._hidden_sources = {normalize_source(s) for s in (hidden_sources or set())}
         self.update()
 
     def begin_place_joint(self, obs_id: str, joint_index: int) -> None:
@@ -169,13 +175,38 @@ class FrameCanvas(QWidget):
     def _inside_image(self, pos: QPointF) -> bool:
         return self._image_rect.contains(pos)
 
-    def _is_visible(self, item: ReviewItem) -> bool:
+    def _is_base_visible(self, item: ReviewItem) -> bool:
         if item.kind == KIND_SKELETON and not self._show_skeletons:
             return False
         if item.kind == KIND_OBJECT and not self._show_objects:
             return False
         if item.status == STATUS_REJECTED and not self._show_rejected:
             return False
+        return True
+
+    def _is_visible(self, item: ReviewItem) -> bool:
+        if not self._is_base_visible(item):
+            return False
+        if normalize_source(item.source) in self._hidden_sources:
+            return False
+        return True
+
+    def _raw_fallback_available(self, item: ReviewItem) -> bool:
+        """When an AI scheme is hidden, show the original MCIS skeleton as fallback."""
+        if normalize_source("mcrec") in self._hidden_sources:
+            return False
+        if item.kind != KIND_SKELETON or item.is_extra:
+            return False
+        if not item.keypoints_overridden or not item.raw_keypoints:
+            return False
+        return True
+
+    def _is_paintable(self, item: ReviewItem) -> bool:
+        if not self._is_base_visible(item):
+            return False
+        source = normalize_source(item.source)
+        if source in self._hidden_sources:
+            return self._raw_fallback_available(item)
         return True
 
     # ---------- painting ----------
@@ -195,13 +226,13 @@ class FrameCanvas(QWidget):
 
         painter.drawImage(self._image_rect, self._image)
 
-        visible = [item for item in self._items if self._is_visible(item)]
+        visible = [item for item in self._items if self._is_paintable(item)]
         visible.sort(key=lambda it: (it.id == self._selected_id, it.kind == KIND_SKELETON))
         for item in visible:
             if item.id != self._selected_id:
                 self._draw_item(painter, item, selected=False)
         selected = next((item for item in visible if item.id == self._selected_id), None)
-        if selected is not None:
+        if selected is not None and self._is_visible(selected):
             self._draw_item(painter, selected, selected=True)
         self._draw_box_preview(painter)
         self._draw_place_hint(painter)
@@ -235,10 +266,8 @@ class FrameCanvas(QWidget):
 
     def _status_color(self, item: ReviewItem) -> QColor:
         if item.status == STATUS_REJECTED:
-            return QColor("#6b7280")
-        if item.status == STATUS_CONFIRMED:
-            return QColor("#22c55e")
-        return QColor("#38bdf8") if item.kind == KIND_SKELETON else QColor("#f59e0b")
+            return QColor(REJECTED_COLOR)
+        return QColor(source_color_hex(item.source, item.kind))
 
     def _item_bbox_view_polygon(self, item: ReviewItem) -> Optional[QPolygonF]:
         if (
@@ -252,9 +281,12 @@ class FrameCanvas(QWidget):
         return None
 
     def _draw_item(self, painter: QPainter, item: ReviewItem, selected: bool) -> None:
+        if normalize_source(item.source) in self._hidden_sources and self._raw_fallback_available(item):
+            self._draw_raw_fallback(painter, item)
+            return
         color = self._status_color(item)
         sealed = QColor("#ffffff") if selected else color
-        pen = QPen(sealed, 3.0 if selected else (1.2 if item.status == STATUS_CONFIRMED else 1.8))
+        pen = QPen(sealed, 3.0 if selected else (2.3 if item.status == STATUS_CONFIRMED else 1.8))
         if item.status == STATUS_REJECTED:
             pen.setStyle(Qt.DashLine)
         painter.setPen(pen)
@@ -302,8 +334,9 @@ class FrameCanvas(QWidget):
             if not (math.isfinite(x) and math.isfinite(y)):
                 continue
             points[index] = self._to_view(x, y)
-        ghost_color = QColor(148, 163, 184)
-        bone_pen = QPen(ghost_color, 1.4, Qt.DashLine)
+        ghost_color = QColor(source_color_hex("mcrec", "skeleton"))
+        ghost_color.setAlpha(210)
+        bone_pen = QPen(ghost_color, 1.3, Qt.DashLine)
         painter.setPen(bone_pen)
         painter.setBrush(Qt.NoBrush)
         if schema:
@@ -311,7 +344,9 @@ class FrameCanvas(QWidget):
                 if a in points and b in points:
                     painter.drawLine(points[a], points[b])
         painter.setPen(QPen(ghost_color, 1.2))
-        painter.setBrush(QBrush(QColor(148, 163, 184, 140)))
+        point_fill = QColor(ghost_color)
+        point_fill.setAlpha(140)
+        painter.setBrush(QBrush(point_fill))
         for point in points.values():
             painter.drawEllipse(point, 2.6, 2.6)
 
@@ -332,8 +367,9 @@ class FrameCanvas(QWidget):
 
         bone_color = QColor("#f8fafc") if selected else color
         if item.status == STATUS_REJECTED:
-            bone_color = QColor("#6b7280")
-        bone_pen = QPen(bone_color, 2.6 if selected else 1.6)
+            bone_color = QColor(REJECTED_COLOR)
+        width = 2.6 if selected else (2.0 if item.status == STATUS_CONFIRMED else 1.6)
+        bone_pen = QPen(bone_color, width)
         if item.status == STATUS_REJECTED:
             bone_pen.setStyle(Qt.DashLine)
         bone_pen.setCapStyle(Qt.RoundCap)
@@ -355,12 +391,63 @@ class FrameCanvas(QWidget):
             painter.setBrush(QBrush(fill))
             painter.drawEllipse(p, radius, radius)
 
-    def _draw_caption(self, painter: QPainter, item: ReviewItem, color: QColor, selected: bool) -> None:
+    def _draw_raw_fallback(self, painter: QPainter, item: ReviewItem) -> None:
+        """Draw the untouched MCIS result when the active AI scheme is hidden."""
+        raw_bbox = item.raw_bbox or item.bbox
+        color = QColor(source_color_hex("mcrec", "skeleton"))
+        pen = QPen(color, 1.8)
+        if item.status == STATUS_REJECTED:
+            pen.setStyle(Qt.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        tl = self._to_view(raw_bbox[0], raw_bbox[1])
+        br = self._to_view(raw_bbox[2], raw_bbox[3])
+        painter.drawRect(QRectF(tl, br).normalized())
+        raw_points = item.raw_keypoints or []
+        schema = self._schema
+        points: dict[int, QPointF] = {}
+        for index, point in enumerate(raw_points):
+            if point is None:
+                continue
+            try:
+                x, y = float(point[0]), float(point[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            points[index] = self._to_view(x, y)
+        bone_pen = QPen(color, 1.6)
+        bone_pen.setCapStyle(Qt.RoundCap)
+        if item.status == STATUS_REJECTED:
+            bone_pen.setStyle(Qt.DashLine)
+        painter.setPen(bone_pen)
+        if schema:
+            for a, b in schema.edges:
+                if a in points and b in points:
+                    painter.drawLine(points[a], points[b])
+        painter.setPen(QPen(QColor(15, 23, 42, 220), 1.2))
+        painter.setBrush(QBrush(color))
+        for p in points.values():
+            painter.drawEllipse(p, 4.0, 4.0)
+        self._draw_caption(painter, item, color, False, prefix_override="MCIS 原始")
+
+    def _draw_caption(
+        self,
+        painter: QPainter,
+        item: ReviewItem,
+        color: QColor,
+        selected: bool,
+        prefix_override: Optional[str] = None,
+    ) -> None:
         score_text = f"{item.score:.2f}" if item.score is not None else "VLM"
         title = item.title
         if item.kind == KIND_SKELETON and item.global_person_id is not None:
             title = f"{title} · 全局#{item.global_person_id}"
-        caption = f"{title}  {score_text}  {STATUS_LABELS.get(item.status, item.status)}"
+        if prefix_override is not None:
+            prefix = f"{prefix_override} · "
+        else:
+            prefix = "" if normalize_source(item.source) == "mcrec" else f"{source_label(item.source)} · "
+        caption = f"{prefix}{title}  {score_text}  {STATUS_LABELS.get(item.status, item.status)}"
         if item.edited:
             caption += " *"
         font = QFont("Microsoft YaHei UI", 9)

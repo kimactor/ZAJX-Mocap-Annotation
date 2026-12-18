@@ -12,6 +12,7 @@ Design:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -28,6 +29,8 @@ from typing import Callable, Optional
 
 from labelpaw.config.paths import get_app_root_dir
 
+from .rtm_catalog import RTM_ADDON, RTM_BUNDLE_SPECS
+
 RUNTIME_REPO_ID = "Maxjin/labelpaw-runtime-base"
 # Pinned commit containing runtime zip, runtime_manifest.json and bundles_manifest.json.
 RUNTIME_REVISION = "0b99360570b7cabafa3926a83af13087ba221e60"
@@ -38,7 +41,33 @@ MODELSCOPE_URL_TEMPLATE = "https://modelscope.cn/models/{repo_id}/resolve/{revis
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 CHUNK_SIZE = 1024 * 1024
 LARGE_FILE_NOTICE_S = 0.5
-CATALOG_BUNDLE_IDS = ("sapiens2-pose-1b", "locateanything3b", "yolo11s-detect", "yolo11s-pose")
+RTM_POSE_VARIANTS = {
+    "rtmo-s": {"provider": "rtmo", "variant": "s"},
+    "rtmo-m": {"provider": "rtmo", "variant": "m"},
+    "rtmo-l": {"provider": "rtmo", "variant": "l"},
+    "rtmpose-t": {"provider": "rtmpose", "variant": "t"},
+    "rtmpose-s": {"provider": "rtmpose", "variant": "s"},
+    "rtmpose-m": {"provider": "rtmpose", "variant": "m"},
+    "rtmpose-l-256": {"provider": "rtmpose", "variant": "l-256"},
+    "rtmpose-l-384": {"provider": "rtmpose", "variant": "l-384"},
+    "rtmpose-x": {"provider": "rtmpose", "variant": "x"},
+    "rtmw-m": {"provider": "rtmw", "variant": "m"},
+    "rtmw-l-256": {"provider": "rtmw", "variant": "l-256"},
+    "rtmw-l-384": {"provider": "rtmw", "variant": "l-384"},
+    "rtmw-x": {"provider": "rtmw", "variant": "x"},
+}
+RTM_BUNDLE_IDS = tuple(RTM_POSE_VARIANTS)
+RTM_WEIGHT_ATTRS = {
+    "rtmo": "rtmo_model_path",
+    "rtmpose": "rtmpose_model_path",
+    "rtmw": "rtmw_model_path",
+}
+CATALOG_BUNDLE_IDS = (
+    "sapiens2-pose-1b",
+    "locateanything3b",
+    "yolo11s-detect",
+    "yolo11s-pose",
+) + RTM_BUNDLE_IDS
 
 
 class RuntimeManagerError(RuntimeError):
@@ -80,6 +109,9 @@ class RuntimeManager:
         venv_factory: Optional[Callable[[str, str, str], str]] = None,
         selftest_runner: Optional[Callable[[str, str, str], None]] = None,
         runtime_probe: Optional[Callable[[str], bool]] = None,
+        addon_probe: Optional[Callable[[str], bool]] = None,
+        bundled_addon_dir: Optional[str] = None,
+        addon_catalog: Optional[dict] = None,
         device: str = "cuda:0",
     ):
         self.data_dir = os.path.abspath(data_dir or default_data_dir())
@@ -90,6 +122,9 @@ class RuntimeManager:
         self._venv_factory = venv_factory
         self._selftest_runner = selftest_runner
         self._runtime_probe = runtime_probe
+        self._addon_probe = addon_probe
+        self._bundled_addon_dir = bundled_addon_dir
+        self._addon_catalog = dict(addon_catalog) if addon_catalog is not None else {"rtm": dict(RTM_ADDON)}
 
     # ---------- paths ----------
     @property
@@ -129,6 +164,169 @@ class RuntimeManager:
         marker = os.path.join(self.runtime_root, ".labelpaw_runtime.json")
         return os.path.isfile(self.base_python) and os.path.isfile(marker)
 
+    # ---------- addons (e.g. onnxruntime + rtmlib for RTM pose) ----------
+    def addon_marker_path(self, addon_id: str = "rtm") -> str:
+        return os.path.join(self.runtime_root, f".labelpaw_addon_{_safe_name(addon_id)}.json")
+
+    def addon_installed(self, addon_id: str = "rtm") -> bool:
+        return self.base_installed() and os.path.isfile(self.addon_marker_path(addon_id))
+
+    def _run_addon_import_probe(self, staging_root: str, modules: list[str]) -> bool:
+        site_dir = os.path.join(staging_root, "Lib", "site-packages")
+        if not os.path.isdir(site_dir):
+            site_dir = staging_root
+        env = dict(os.environ)
+        for key in ("PYTHONHOME", "PYTHONSTARTUP"):
+            env.pop(key, None)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = site_dir + (os.pathsep + existing if existing else "")
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        imports = "; ".join(f"import {name}" for name in modules if name)
+        code = f"{imports}; print('ADDON_OK')" if imports else "print('ADDON_OK')"
+        try:
+            result = subprocess.run(
+                [self.base_python, "-c", code],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            return False
+        return result.returncode == 0 and "ADDON_OK" in (result.stdout or "")
+
+    def ensure_addon(self, addon_id: str = "rtm", progress_cb=None, cancel_check=None) -> bool:
+        if not self.base_installed():
+            raise RuntimeManagerError("共享运行环境未安装，无法安装运行组件")
+        if self.addon_installed(addon_id):
+            return True
+        spec = dict(self._addon_catalog.get(addon_id) or {})
+        archive_name = str(spec.get("archive") or "")
+        local_archive = ""
+        if archive_name:
+            candidate = os.path.join(self._default_bundled_addon_dir(), archive_name)
+            if os.path.isfile(candidate):
+                local_archive = candidate
+        if not spec or not local_archive:
+            manifest = self.runtime_manifest()
+            remote_spec = (manifest.get("addons") or {}).get(addon_id)
+            if isinstance(remote_spec, dict):
+                spec = dict(remote_spec)
+                archive_name = str(spec.get("archive") or archive_name)
+            candidate = os.path.join(self._default_bundled_addon_dir(), archive_name) if archive_name else ""
+            if candidate and os.path.isfile(candidate):
+                local_archive = candidate
+            elif archive_name:
+                local_archive = ""
+        title = str(spec.get("title") or "RTM 姿态运行组件")
+        size = int(spec.get("size") or spec.get("archive_size") or 0)
+        sha = str(spec.get("sha256") or spec.get("archive_sha256") or "")
+        if not archive_name or not sha:
+            raise RuntimeManagerError(f"运行环境清单缺少组件: {addon_id}")
+        downloaded = False
+        if local_archive:
+            if size > 0 and os.path.getsize(local_archive) != size:
+                raise RuntimeManagerError("内置运行组件大小校验失败")
+            if sha and sha256_file(local_archive, cancel_check).lower() != sha.lower():
+                raise RuntimeManagerError("内置运行组件 SHA256 校验失败")
+            archive_path = local_archive
+            self._emit(progress_cb, 0, max(1, size), f"准备运行组件 {title}...")
+        else:
+            if size <= 0:
+                raise RuntimeManagerError("运行组件清单无效")
+            download_dir = self.downloads_root
+            os.makedirs(download_dir, exist_ok=True)
+            archive_path = os.path.join(download_dir, _safe_name(archive_name))
+
+            def dl_progress(done: int, _label: str) -> None:
+                self._emit(
+                    progress_cb,
+                    min(done, size),
+                    size,
+                    f"下载 {title}: {done / 1024 / 1024:.1f} / {size / 1024 / 1024:.1f} MB",
+                )
+
+            self._download_verified(
+                self.file_url(self.repo_id, self.revision, archive_name),
+                archive_path,
+                size,
+                sha,
+                dl_progress,
+                cancel_check,
+                archive_name,
+            )
+            downloaded = True
+        staging = os.path.join(self.data_dir, "cache", f".addon-{_safe_name(addon_id)}-{os.getpid()}")
+        if os.path.isdir(staging):
+            shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging, exist_ok=True)
+        moved: list[str] = []
+        try:
+            with zipfile.ZipFile(archive_path) as zf:
+                infos = zf.infolist()
+                total = max(1, len(infos))
+                for index, info in enumerate(infos):
+                    self._check_cancel(cancel_check)
+                    zf.extract(info, staging)
+                    if index % 100 == 0 or index == total - 1:
+                        self._emit(progress_cb, max(1, size), max(1, size), f"解压 {title}: {index + 1}/{total}")
+            verify_modules = [str(m) for m in (spec.get("verify_imports") or [])]
+            if verify_modules:
+                if self._addon_probe is not None:
+                    ok = bool(self._addon_probe(staging))
+                else:
+                    ok = self._run_addon_import_probe(staging, verify_modules)
+                if not ok:
+                    raise RuntimeManagerError("运行组件导入自检失败")
+            self._check_cancel(cancel_check)
+            for root, _dirs, files in os.walk(staging):
+                rel = os.path.relpath(root, staging)
+                target_dir = self.runtime_root if rel == "." else os.path.join(self.runtime_root, rel)
+                os.makedirs(target_dir, exist_ok=True)
+                for name in files:
+                    src = os.path.join(root, name)
+                    dst = os.path.join(target_dir, name)
+                    if not os.path.exists(dst):
+                        moved.append(dst)
+                    try:
+                        os.replace(src, dst)
+                    except OSError:
+                        shutil.copy2(src, dst)
+                        try:
+                            os.remove(src)
+                        except OSError:
+                            pass
+            marker = {
+                "addon_id": addon_id,
+                "title": title,
+                "archive": archive_name,
+                "sha256": sha,
+                "source": "bundled" if not downloaded else "repo",
+                "installed_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            with open(self.addon_marker_path(addon_id), "w", encoding="utf-8") as f:
+                json.dump(marker, f, ensure_ascii=False, indent=2)
+            self._emit(progress_cb, max(1, size), max(1, size), f"{title} 安装完成")
+            return True
+        except Exception:
+            for path in moved:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+            if downloaded:
+                try:
+                    os.remove(archive_path)
+                except OSError:
+                    pass
+
     # ---------- URLs / manifests ----------
     def file_url(self, repo_id: str, revision: str, path: str) -> str:
         return self.url_template.format(
@@ -136,6 +334,51 @@ class RuntimeManager:
             revision=urllib.parse.quote(revision, safe=""),
             path=urllib.parse.quote(path.lstrip("/"), safe="/"),
         )
+
+    def _item_url(self, item: dict, repo_id: str, revision: str, remote: str) -> str:
+        url = str(item.get("url") or "").strip()
+        if url:
+            return url
+        return self.file_url(
+            str(item.get("repo_id") or repo_id),
+            str(item.get("revision") or revision),
+            remote,
+        )
+
+    def _extract_bundle_archive(self, archive_path: str, dest: str) -> None:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with zipfile.ZipFile(archive_path) as zf:
+            names = [name for name in zf.namelist() if not name.endswith("/")]
+            onnx_names = [name for name in names if name.lower().endswith(".onnx")]
+            if onnx_names and "." in os.path.basename(dest):
+                pick = next(
+                    (name for name in onnx_names if os.path.basename(name).lower() == "end2end.onnx"),
+                    None,
+                )
+                if pick is None:
+                    pick = max(onnx_names, key=lambda n: zf.getinfo(n).file_size)
+                tmp = dest + ".tmp"
+                try:
+                    with zf.open(pick) as src, open(tmp, "wb") as out:
+                        shutil.copyfileobj(src, out, CHUNK_SIZE)
+                    os.replace(tmp, dest)
+                finally:
+                    if os.path.isfile(tmp):
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                return
+            base = os.path.abspath(dest)
+            os.makedirs(base, exist_ok=True)
+            for name in names:
+                rel = _safe_relpath(name)
+                target = os.path.abspath(os.path.join(base, rel.replace("/", os.sep)))
+                if not self._is_under(target, base):
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(name) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, CHUNK_SIZE)
 
     def _fetch_json(self, name: str, repo_id: Optional[str] = None, revision: Optional[str] = None) -> dict:
         url = self.file_url(repo_id or self.repo_id, revision or self.revision, name)
@@ -149,7 +392,22 @@ class RuntimeManager:
         return self._fetch_json(RUNTIME_MANIFEST_NAME)
 
     def bundles_manifest(self) -> dict:
-        return self._fetch_json(BUNDLES_MANIFEST_NAME)
+        data = self._fetch_json(BUNDLES_MANIFEST_NAME)
+        bundles = dict(data.get("bundles") or {})
+        for bundle_id, spec in RTM_BUNDLE_SPECS.items():
+            bundles.setdefault(bundle_id, copy.deepcopy(spec))
+        data["bundles"] = bundles
+        return data
+
+    def _default_bundled_addon_dir(self) -> str:
+        if self._bundled_addon_dir:
+            return self._bundled_addon_dir
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidate = os.path.join(meipass, "packaging", "vendor")
+            if os.path.isdir(candidate):
+                return candidate
+        return os.path.join(get_app_root_dir(), "packaging", "vendor")
 
     def _emit(self, cb, done: int, total: int, message: str) -> None:
         if cb is not None:
@@ -378,6 +636,25 @@ class RuntimeManager:
             worker = "locateanything_worker.py"
             model = os.path.join(bundle_root, "model")
             args = [venv_python, "-u", worker_script_path(worker), "--model", model, "--device", self.device]
+        elif bundle_id in RTM_POSE_VARIANTS or provider in ("rtmo", "rtmpose", "rtmw"):
+            actual_provider = provider or RTM_POSE_VARIANTS[bundle_id]["provider"]
+            model = self.bundle_file(bundle_id, f"model/{bundle_id}.onnx")
+            for item in (spec or {}).get("files") or []:
+                local = str(item.get("local") or "")
+                if local.lower().endswith(".onnx"):
+                    model = os.path.join(bundle_root, local.replace("/", os.sep))
+                    break
+            args = [
+                venv_python,
+                "-u",
+                worker_script_path("rtm_pose_worker.py"),
+                "--provider",
+                actual_provider,
+                "--model",
+                model,
+                "--device",
+                "cpu",
+            ]
         elif provider in ("yolo_detect", "yolo_pose") or bundle_id.startswith("yolo"):
             task = "detect" if provider == "yolo_detect" or bundle_id.endswith("detect") else "pose"
             files = (spec or {}).get("files") or []
@@ -427,6 +704,11 @@ class RuntimeManager:
             raise RuntimeManagerError(f"未知模型 bundle: {bundle_id}")
         progress_cb and self._emit(progress_cb, 0, 100, "检查基础运行时...")
         base_python = self.ensure_base_runtime(progress_cb, cancel_check)
+        addon_id = str(spec.get("requires_addon") or "").strip()
+        if addon_id:
+            if not self.addon_installed(addon_id):
+                progress_cb and self._emit(progress_cb, 0, 100, "安装 RTM 姿态运行组件（CPU ONNX）...")
+            self.ensure_addon(addon_id, None, cancel_check)
 
         bundle_root = self.bundle_dir(bundle_id)
         safe_id = _safe_name(bundle_id)
@@ -449,19 +731,28 @@ class RuntimeManager:
                 dest = os.path.join(staging, local.replace("/", os.sep))
                 file_base = base_done
                 file_size = max(0, size)
+                is_archive = bool(item.get("archive"))
 
                 def dl_cb(done: int, _label: str, _fb=file_base, _fs=file_size, _remote=remote, _title=title) -> None:
                     self._emit(progress_cb, _fb + done, total_bytes, f"下载 {_title}: {_remote}")
 
+                download_dest = dest + ".download.zip" if is_archive else dest
                 self._download_verified(
-                    self.file_url(repo_id, revision, remote),
-                    dest,
+                    self._item_url(item, repo_id, revision, remote),
+                    download_dest,
                     file_size or None,
                     sha or None,
                     dl_cb,
                     cancel_check,
                     remote,
                 )
+                if is_archive:
+                    self._check_cancel(cancel_check)
+                    self._extract_bundle_archive(download_dest, dest)
+                    try:
+                        os.remove(download_dest)
+                    except OSError:
+                        pass
                 base_done += file_size
                 self._emit(progress_cb, base_done, total_bytes, f"已校验 {remote}")
 
@@ -502,6 +793,14 @@ class RuntimeManager:
                 raise
             if had_old and os.path.isdir(backup):
                 shutil.rmtree(backup, ignore_errors=True)
+            provider_name = str(spec.get("provider") or "")
+            if provider_name in ("rtmo", "rtmpose", "rtmw"):
+                # Keep one active version per RTM pose family.
+                for other_id, meta in RTM_POSE_VARIANTS.items():
+                    if other_id != bundle_id and meta.get("provider") == provider_name:
+                        other_dir = self.bundle_dir(other_id)
+                        if os.path.isdir(other_dir):
+                            shutil.rmtree(other_dir, ignore_errors=True)
             self._emit(progress_cb, total_bytes, total_bytes, f"{title} 安装完成")
             return {
                 "id": bundle_id,
@@ -598,6 +897,11 @@ class RuntimeManager:
             return self.bundle_file(bundle_id, "weights/yolo11s.pt")
         if bundle_id == "yolo11s-pose":
             return self.bundle_file(bundle_id, "weights/yolo11s-pose.pt")
+        if bundle_id in RTM_POSE_VARIANTS:
+            info = self.installed_info(bundle_id) or {}
+            attr = RTM_WEIGHT_ATTRS[RTM_POSE_VARIANTS[bundle_id]["provider"]]
+            rel = (info.get("settings_mapping") or {}).get(attr) or f"model/{bundle_id}.onnx"
+            return self.bundle_file(bundle_id, str(rel))
         info = self.installed_info(bundle_id) or {}
         for key in ("yolo_detect_weights", "yolo_pose_weights"):
             rel = (info.get("settings_mapping") or {}).get(key)
@@ -615,6 +919,9 @@ class RuntimeManager:
             attr, want_dir = "yolo_detect_weights", False
         elif bundle_id == "yolo11s-pose":
             attr, want_dir = "yolo_pose_weights", False
+        elif bundle_id in RTM_POSE_VARIANTS:
+            attr = RTM_WEIGHT_ATTRS[RTM_POSE_VARIANTS[bundle_id]["provider"]]
+            want_dir = False
         else:
             return ""
         value = str(getattr(settings, attr, "") or "").strip()
@@ -718,6 +1025,39 @@ class RuntimeManager:
             target_python = ""
         if yolo_current != target_python:
             set_value("yolo_python", target_python)
+
+        # RTM pose families (RTMO / RTMPose / RTMW): CPU ONNX, one active variant each.
+        rtm_bundles: list[tuple[str, str, str]] = []
+        for bid in RTM_BUNDLE_IDS:
+            if not self.bundle_installed(bid):
+                continue
+            info = self.installed_info(bid) or {}
+            provider = str(info.get("provider") or RTM_POSE_VARIANTS[bid]["provider"])
+            rtm_bundles.append((str(info.get("installed_at") or ""), bid, provider))
+        rtm_bundles.sort(key=lambda item: item[0])
+        for provider, attr in RTM_WEIGHT_ATTRS.items():
+            cur = str(getattr(settings, attr, "") or "").strip()
+            candidates = [item for item in rtm_bundles if item[2] == provider]
+            if candidates:
+                _, active_id, _ = candidates[-1]
+                if self._is_bundle_path(cur) or not self._is_valid_weight(cur):
+                    set_value(attr, self.bundle_primary_weight(active_id))
+            elif cur and (self._is_bundle_path(cur) or not self._is_valid_weight(cur)):
+                set_value(attr, "")
+        rtm_current = str(getattr(settings, "rtm_python", "") or "").strip()
+        if rtm_bundles:
+            _, active_rtm_id, _ = rtm_bundles[-1]
+            target_rtm_python = self.bundle_python(active_rtm_id)
+        elif self.base_installed():
+            target_rtm_python = self.base_python
+        elif self._is_managed_python(rtm_current):
+            target_rtm_python = ""
+        elif rtm_current and os.path.isfile(rtm_current):
+            target_rtm_python = rtm_current
+        else:
+            target_rtm_python = ""
+        if rtm_current != target_rtm_python:
+            set_value("rtm_python", target_rtm_python)
         return changed
 
 

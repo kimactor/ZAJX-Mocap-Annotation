@@ -17,5 +17,22 @@
   "sapiens": "2.0.0 (vendored package)",
   "created_at": "2026-12-18",
   "source": "local verified sapiens2 conda environment, cleaned portable copy with vendored sapiens package",
-  "used_for": ["sapiens2_worker.py", "locateanything_worker.py", "yolo_worker.py"]
+  "used_for": [
+    "sapiens2_worker.py",
+    "locateanything_worker.py",
+    "yolo_worker.py",
+    "rtm_pose_worker.py"
+  ],
+  "addons": {
+    "rtm": {
+      "title": "RTM 姿态运行组件（CPU ONNX Runtime + rtmlib）",
+      "archive": "addons/rtm-py312-win64.zip",
+      "size": 12968100,
+      "sha256": "744492146d513d574d07304328b290e2eb8b896abcacd4d37c6949688f63e221",
+      "verify_imports": [
+        "onnxruntime",
+        "rtmlib"
+      ]
+    }
+  }
 }

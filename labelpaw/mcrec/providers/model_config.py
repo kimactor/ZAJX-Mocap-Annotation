@@ -20,6 +20,10 @@ class ModelSettings:
     yolo_python: str = ""
     yolo_detect_weights: str = ""
     yolo_pose_weights: str = ""
+    rtmo_model_path: str = ""
+    rtmpose_model_path: str = ""
+    rtmw_model_path: str = ""
+    rtm_python: str = ""
     yolo_conf: float = 0.25
     device: str = "cuda:0"
     config_path: str = field(default="", repr=False, compare=False)
@@ -92,6 +96,10 @@ def load_model_settings(path: str | None = None) -> ModelSettings:
                     "yolo_python",
                     "yolo_detect_weights",
                     "yolo_pose_weights",
+                    "rtmo_model_path",
+                    "rtmpose_model_path",
+                    "rtmw_model_path",
+                    "rtm_python",
                     "device",
                 ):
                     value = data.get(key)

@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Unified model configuration dialog: downloads/installs/uninstalls models,
-lets users choose local weights, and hides Python environments from users."""
+"""Unified model configuration dialog.
+
+Downloads/installs/uninstalls model bundles in a background controller that
+keeps running when the dialog is closed. Python environments are hidden from
+users; local weight selection is available for every model including RTMO /
+RTMPose / RTMW CPU ONNX pose models.
+"""
 from __future__ import annotations
 
 import os
 from datetime import datetime
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
@@ -20,13 +26,21 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
+    QWidget,
 )
 
 from labelpaw.config.paths import get_app_root_dir
 
 from .branding import app_icon, logo_pixmap
-from .runtime_manager import RuntimeCancelled, RuntimeManager
+from .runtime_manager import (
+    CATALOG_BUNDLE_IDS,
+    RTM_POSE_VARIANTS,
+    RTM_WEIGHT_ATTRS,
+    RuntimeManager,
+)
+from .runtime_tasks import RuntimeTaskController
 
 _DIALOG_QSS = """
 QDialog { background: #0b1220; color: #e2e8f0; }
@@ -35,11 +49,14 @@ QLabel#rtTitle { color: #f8fafc; font-size: 15px; font-weight: 600; }
 QLabel#rtCardTitle { color: #f8fafc; font-size: 13px; font-weight: 600; }
 QLabel#rtHint { color: #94a3b8; font-size: 11px; }
 QFrame#rtCard { background: #111827; border: 1px solid #334155; border-radius: 8px; }
-QLineEdit {
+QScrollArea { background: transparent; border: none; }
+QWidget#rtCards { background: transparent; }
+QLineEdit, QComboBox {
     background: #0f172a; color: #e2e8f0; border: 1px solid #334155;
     border-radius: 5px; padding: 4px 7px;
 }
 QLineEdit:read-only { color: #cbd5e1; }
+QComboBox::drop-down { border: none; width: 18px; }
 QDoubleSpinBox {
     background: #0f172a; color: #e2e8f0; border: 1px solid #334155;
     border-radius: 5px; padding: 3px 6px;
@@ -65,10 +82,10 @@ BUNDLE_TITLES = {
     "yolo11s-pose": "YOLO11s 姿态（Ultralytics 官方）",
 }
 BUNDLE_DESCRIPTIONS = {
-    "sapiens2-pose-1b": "官方模型仓库 facebook/sapiens2-pose-1b，权重约 6.08 GB；用于骨架关键点重标。",
-    "locateanything3b": "官方/社区仓库 nv-community/LocateAnything-3B，约 7.66 GB（下载约 7.1 GiB）；用于按类别定位物体框。",
-    "yolo11s-detect": "官方仓库 Ultralytics/YOLO11 的 yolo11s.pt（约 19 MB）；用于快速物体框预标注。",
-    "yolo11s-pose": "官方仓库 Ultralytics/YOLO11 的 yolo11s-pose.pt（约 20 MB）；用于快速骨架姿态预标注。",
+    "sapiens2-pose-1b": "官方模型仓库 facebook/sapiens2-pose-1b，权重约 6.08 GB；用于骨架关键点重标（GPU）。",
+    "locateanything3b": "官方/社区仓库 nv-community/LocateAnything-3B，约 7.66 GB（下载约 7.1 GiB）；用于按类别定位物体框（GPU）。",
+    "yolo11s-detect": "官方仓库 Ultralytics/YOLO11 的 yolo11s.pt（约 19 MB）；用于快速物体框预标注（GPU）。",
+    "yolo11s-pose": "官方仓库 Ultralytics/YOLO11 的 yolo11s-pose.pt（约 20 MB）；用于快速骨架姿态预标注（GPU）。",
 }
 WEIGHT_ATTRS = {
     "sapiens2-pose-1b": "sapiens2_checkpoint",
@@ -76,6 +93,58 @@ WEIGHT_ATTRS = {
     "yolo11s-detect": "yolo_detect_weights",
     "yolo11s-pose": "yolo_pose_weights",
 }
+RTM_FAMILIES = {
+    "rtmo": {
+        "title": "RTMO 姿态（多人一阶段 · CPU）",
+        "desc": "官方 OpenMMLab 一阶段多人姿态 ONNX：自动检出人物并重标配对骨架，未配对的检测作为新骨架建议；"
+                "运行在 CPU，不占用训练显存。",
+        "variants": [
+            ("rtmo-s", "s（约 35 MB）"),
+            ("rtmo-m", "m（约 79 MB）"),
+            ("rtmo-l", "l（约 156 MB）"),
+        ],
+    },
+    "rtmpose": {
+        "title": "RTMPose 姿态（逐人精标 · CPU）",
+        "desc": "官方 OpenMMLab RTMPose body7（COCO-17）ONNX：按待确认骨架框逐人重标关键点；"
+                "运行在 CPU，不占用训练显存。",
+        "variants": [
+            ("rtmpose-t", "t · 256×192（约 12 MB）"),
+            ("rtmpose-s", "s · 256×192（约 20 MB）"),
+            ("rtmpose-m", "m · 256×192（约 48 MB）"),
+            ("rtmpose-l-256", "l · 256×192（约 98 MB）"),
+            ("rtmpose-l-384", "l · 384×288（约 99 MB）"),
+            ("rtmpose-x", "x · 384×288（约 176 MB）"),
+        ],
+    },
+    "rtmw": {
+        "title": "RTMW 姿态（全身 133 点取 COCO-17 · CPU）",
+        "desc": "官方 OpenMMLab RTMW wholebody ONNX（取前 17 个 COCO 身体关键点）：按待确认骨架框逐人重标；"
+                "运行在 CPU，不占用训练显存。",
+        "variants": [
+            ("rtmw-m", "m · 256×192（约 55 MB）"),
+            ("rtmw-l-256", "l · 256×192（约 203 MB）"),
+            ("rtmw-l-384", "l · 384×288（约 204 MB）"),
+            ("rtmw-x", "x · 384×288（约 327 MB）"),
+        ],
+    },
+}
+RTM_BUNDLE_TITLES = {
+    bid: f"{provider.upper() if provider != 'rtmpose' else 'RTMPose'} 姿态 · {label.split('（')[0]}"
+    for provider, spec in RTM_FAMILIES.items()
+    for bid, label in spec["variants"]
+}
+BUNDLE_TITLES_ALL = {**BUNDLE_TITLES, **RTM_BUNDLE_TITLES}
+
+
+def _bundle_title(bundle_id: str) -> str:
+    return BUNDLE_TITLES_ALL.get(bundle_id, bundle_id)
+
+
+def _weight_attr(bundle_id: str) -> str:
+    if bundle_id in RTM_POSE_VARIANTS:
+        return RTM_WEIGHT_ATTRS[RTM_POSE_VARIANTS[bundle_id]["provider"]]
+    return WEIGHT_ATTRS[bundle_id]
 
 
 def _recent_trained_weights(limit: int = 30) -> list[str]:
@@ -96,66 +165,35 @@ def _recent_trained_weights(limit: int = 30) -> list[str]:
     return [path for _, path in found[: max(1, int(limit))]]
 
 
-class _RuntimeTaskWorker(QThread):
-    progress = Signal(int, int, str)
-    succeeded = Signal(str, object)
-    failed = Signal(str, str)
-
-    def __init__(self, manager: RuntimeManager, action: str, bundle_id: Optional[str] = None, parent=None):
-        super().__init__(parent)
-        self.manager = manager
-        self.action = action
-        self.bundle_id = bundle_id
-        self._cancel_requested = False
-
-    def cancel(self) -> None:
-        self._cancel_requested = True
-
-    def _cancelled(self) -> bool:
-        return self._cancel_requested
-
-    def run(self) -> None:
-        try:
-            if self.action == "install_base":
-                result = self.manager.ensure_base_runtime(self._emit_progress, self._cancelled)
-            elif self.action == "install_bundle":
-                result = self.manager.install_bundle(self.bundle_id, self._emit_progress, self._cancelled)
-            elif self.action == "uninstall_base":
-                self.manager.uninstall_base_runtime()
-                result = True
-            elif self.action == "uninstall_bundle":
-                result = self.manager.uninstall_bundle(self.bundle_id)
-            else:
-                raise RuntimeError(f"未知操作: {self.action}")
-        except RuntimeCancelled as exc:
-            self.failed.emit(self.action, str(exc) or "已取消")
-        except Exception as exc:
-            self.failed.emit(self.action, str(exc))
-        else:
-            self.succeeded.emit(self.action, result)
-
-    def _emit_progress(self, done: int, total: int, message: str) -> None:
-        self.progress.emit(int(done), int(total), str(message))
-
-
 class ModelConfigDialog(QDialog):
-    """Merged “模型配置”: model install/uninstall + local weight selection."""
+    """Merged “模型配置”: model install/uninstall + local weights; background tasks survive closing."""
 
     def __init__(
         self,
         manager: RuntimeManager,
         settings,
         on_settings_changed: Optional[Callable] = None,
+        controller: Optional[RuntimeTaskController] = None,
         parent=None,
     ):
         super().__init__(parent)
         self.manager = manager
         self.settings = settings
         self._on_settings_changed = on_settings_changed
-        self._worker: Optional[_RuntimeTaskWorker] = None
+        if controller is None:
+            controller = RuntimeTaskController(
+                manager,
+                lambda: self.settings,
+                on_settings_changed,
+                parent=self,
+            )
+        self.controller = controller
         self._settings_dirty = False
+        self._ui_busy = False
+        self._rtm_synced: set[str] = set()
         self.setWindowTitle("模型配置")
-        self.setMinimumWidth(880)
+        self.setMinimumWidth(920)
+        self.resize(960, 780)
         self.setStyleSheet(_DIALOG_QSS)
         icon = app_icon()
         if not icon.isNull():
@@ -168,9 +206,9 @@ class ModelConfigDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(10)
         logo = QLabel()
-        pixmap = logo_pixmap(40)
-        if not pixmap.isNull():
-            logo.setPixmap(pixmap)
+        header_pixmap = logo_pixmap(40)
+        if not header_pixmap.isNull():
+            logo.setPixmap(header_pixmap)
             logo.setFixedSize(40, 40)
             header.addWidget(logo)
         title_col = QVBoxLayout()
@@ -178,7 +216,7 @@ class ModelConfigDialog(QDialog):
         title = QLabel("模型配置", objectName="rtTitle")
         intro = QLabel(
             "下载并安装模型即可使用，也可以为每个模型选择本地权重；运行环境由软件自动管理，无需手动配置。\n"
-            "模型权重来自官方 ModelScope 仓库，安装文件保存在软件目录 data/ 下，下载后可离线使用。",
+            "下载/安装任务在后台运行：关闭本窗口不会中断，主界面可看到进度，重新打开本窗口可继续查看或取消。",
             objectName="rtHint",
         )
         intro.setWordWrap(True)
@@ -186,6 +224,18 @@ class ModelConfigDialog(QDialog):
         title_col.addWidget(intro)
         header.addLayout(title_col, 1)
         root.addLayout(header)
+
+        # Scrollable cards (shared runtime, GPU models, CPU RTM pose models)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        cards_widget = QWidget(objectName="rtCards")
+        cards_layout = QVBoxLayout(cards_widget)
+        cards_layout.setContentsMargins(0, 0, 4, 0)
+        cards_layout.setSpacing(8)
+        scroll.setWidget(cards_widget)
+        root.addWidget(scroll, 1)
 
         # Shared base runtime card (no paths / environments shown)
         base_card, base_layout = self._make_card()
@@ -200,14 +250,14 @@ class ModelConfigDialog(QDialog):
         base_text.addWidget(self.lbl_base_detail)
         base_layout.addLayout(base_text, 1)
         self.btn_install_base = QPushButton("下载并安装运行环境")
-        self.btn_install_base.clicked.connect(lambda: self._start_task("install_base"))
+        self.btn_install_base.clicked.connect(lambda: self._start_task("install_base", title="共享运行环境"))
         self.btn_uninstall_base = QPushButton("卸载运行环境")
-        self.btn_uninstall_base.clicked.connect(lambda: self._start_task("uninstall_base"))
+        self.btn_uninstall_base.clicked.connect(lambda: self._start_task("uninstall_base", title="共享运行环境"))
         base_layout.addWidget(self.btn_install_base)
         base_layout.addWidget(self.btn_uninstall_base)
-        root.addWidget(base_card)
+        cards_layout.addWidget(base_card)
 
-        # Per-model cards: download/install, uninstall, local weight selection
+        # GPU model cards
         self._bundle_widgets: dict[str, dict] = {}
         for bundle_id in BUNDLE_ORDER:
             card, card_layout = self._make_card(vertical=True)
@@ -226,21 +276,26 @@ class ModelConfigDialog(QDialog):
             top_row.addLayout(text_col, 1)
 
             btn_install = QPushButton("下载并安装")
-            btn_install.clicked.connect(lambda checked=False, bid=bundle_id: self._start_task("install_bundle", bid))
+            btn_install.clicked.connect(lambda checked=False, bid=bundle_id: self._start_task("install_bundle", bid, _bundle_title(bid)))
             btn_uninstall = QPushButton("卸载")
-            btn_uninstall.clicked.connect(lambda checked=False, bid=bundle_id: self._start_task("uninstall_bundle", bid))
+            btn_uninstall.clicked.connect(lambda checked=False, bid=bundle_id: self._start_task("uninstall_bundle", bid, _bundle_title(bid)))
             top_row.addWidget(btn_install)
             top_row.addWidget(btn_uninstall)
             card_layout.addLayout(top_row)
 
+            if bundle_id in ("sapiens2-pose-1b", "locateanything3b"):
+                hint = QLabel("GPU 模型：单帧推理后默认自动释放显存，批量结束自动卸载；也可随时点“停止模型”释放，不打断训练任务。", objectName="rtHint")
+            else:
+                hint = QLabel("GPU 模型：单帧推理后默认自动释放显存，批量结束自动卸载；也可随时点“停止模型”释放。", objectName="rtHint")
+            hint.setWordWrap(True)
+            card_layout.addWidget(hint)
+
             local_row = QHBoxLayout()
             local_row.setSpacing(6)
-            lbl_local = QLabel("本地权重:", objectName="rtHint")
-            local_row.addWidget(lbl_local)
+            local_row.addWidget(QLabel("本地权重:", objectName="rtHint"))
             edit_local = QLineEdit()
             edit_local.setReadOnly(True)
             edit_local.setPlaceholderText("未选择（使用在线模型）")
-            edit_local.setToolTip("当前使用的本地权重路径；右侧可选择本地权重或清除")
             local_row.addWidget(edit_local, 1)
             btn_pick = QPushButton("选择本地权重…")
             btn_pick.clicked.connect(lambda checked=False, bid=bundle_id: self._pick_local_weight(bid))
@@ -259,7 +314,7 @@ class ModelConfigDialog(QDialog):
             local_row.addWidget(btn_clear)
             card_layout.addLayout(local_row)
 
-            root.addWidget(card)
+            cards_layout.addWidget(card)
             self._bundle_widgets[bundle_id] = {
                 "status": lbl_status,
                 "install": btn_install,
@@ -270,6 +325,66 @@ class ModelConfigDialog(QDialog):
                 "local_clear": btn_clear,
             }
 
+        # CPU RTM pose family cards (variant combo + install/uninstall + local weight)
+        self._rtm_widgets: dict[str, dict] = {}
+        for provider, spec in RTM_FAMILIES.items():
+            card, card_layout = self._make_card(vertical=True)
+            top_row = QHBoxLayout()
+            top_row.setSpacing(8)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            lbl_title = QLabel(spec["title"], objectName="rtCardTitle")
+            lbl_desc = QLabel(spec["desc"], objectName="rtHint")
+            lbl_desc.setWordWrap(True)
+            lbl_status = QLabel("状态：未安装", objectName="rtHint")
+            lbl_status.setWordWrap(True)
+            text_col.addWidget(lbl_title)
+            text_col.addWidget(lbl_desc)
+            text_col.addWidget(lbl_status)
+            top_row.addLayout(text_col, 1)
+            top_row.addWidget(QLabel("版本:", objectName="rtHint"))
+            combo = QComboBox()
+            for bundle_id, label in spec["variants"]:
+                combo.addItem(label, bundle_id)
+            combo.setMinimumWidth(170)
+            top_row.addWidget(combo)
+            btn_install = QPushButton("下载并安装")
+            btn_install.clicked.connect(lambda checked=False, p=provider: self._install_selected_rtm(p))
+            btn_uninstall = QPushButton("卸载")
+            btn_uninstall.clicked.connect(lambda checked=False, p=provider: self._uninstall_selected_rtm(p))
+            top_row.addWidget(btn_install)
+            top_row.addWidget(btn_uninstall)
+            card_layout.addLayout(top_row)
+
+            local_row = QHBoxLayout()
+            local_row.setSpacing(6)
+            local_row.addWidget(QLabel("本地权重:", objectName="rtHint"))
+            edit_local = QLineEdit()
+            edit_local.setReadOnly(True)
+            edit_local.setPlaceholderText("未选择（可选本地 .onnx 权重）")
+            local_row.addWidget(edit_local, 1)
+            btn_pick = QPushButton("选择本地权重…")
+            btn_pick.clicked.connect(lambda checked=False, p=provider: self._pick_rtm_local_weight(p))
+            local_row.addWidget(btn_pick)
+            btn_clear = QPushButton("清除本地")
+            btn_clear.clicked.connect(
+                lambda checked=False, p=provider: self._clear_local_weight(RTM_FAMILIES[p]["variants"][0][0])
+            )
+            local_row.addWidget(btn_clear)
+            card_layout.addLayout(local_row)
+
+            cards_layout.addWidget(card)
+            combo.currentIndexChanged.connect(lambda _idx, p=provider: self._on_rtm_variant_changed(p))
+            self._rtm_widgets[provider] = {
+                "combo": combo,
+                "status": lbl_status,
+                "install": btn_install,
+                "uninstall": btn_uninstall,
+                "local_edit": edit_local,
+                "local_pick": btn_pick,
+                "local_clear": btn_clear,
+            }
+
         # Non-environment options (device, YOLO confidence threshold)
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
@@ -277,7 +392,7 @@ class ModelConfigDialog(QDialog):
         self.edit_device = QLineEdit()
         self.edit_device.setPlaceholderText("cuda:0")
         self.edit_device.setFixedWidth(90)
-        self.edit_device.setToolTip("模型推理设备，默认 cuda:0；无 GPU 可填 cpu")
+        self.edit_device.setToolTip("GPU 模型推理设备，默认 cuda:0；无 GPU 可填 cpu（RTM 姿态模型固定使用 CPU）")
         options_row.addWidget(self.edit_device)
         options_row.addSpacing(18)
         options_row.addWidget(QLabel("YOLO 置信度阈值:"))
@@ -302,10 +417,11 @@ class ModelConfigDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
-        self.btn_cancel_task = QPushButton("取消任务")
+        self.btn_cancel_task = QPushButton("取消后台任务")
         self.btn_cancel_task.setEnabled(False)
         self.btn_cancel_task.clicked.connect(self._cancel_current)
         self.btn_close = QPushButton("关闭")
+        self.btn_close.setToolTip("关闭窗口不会中断后台下载/安装任务")
         self.btn_close.clicked.connect(self.accept)
         btn_row.addWidget(self.btn_cancel_task)
         btn_row.addWidget(self.btn_close)
@@ -318,7 +434,17 @@ class ModelConfigDialog(QDialog):
             self.edit_yolo_conf.setValue(0.25)
         self.edit_device.editingFinished.connect(self._on_advanced_changed)
         self.edit_yolo_conf.editingFinished.connect(self._on_advanced_changed)
+
+        self.controller.progress.connect(self._on_progress)
+        self.controller.busyChanged.connect(self._on_busy_changed)
+        self.controller.succeeded.connect(self._on_succeeded)
+        self.controller.failed.connect(self._on_failed)
         self._refresh_status()
+        if self.controller.is_busy():
+            self._on_busy_changed(True)
+        else:
+            self._set_busy(False)
+        QTimer.singleShot(0, self._offer_missing_rtm_addon_on_open)
 
     # ---------- card helpers ----------
     def _make_card(self, vertical: bool = False):
@@ -328,8 +454,35 @@ class ModelConfigDialog(QDialog):
         else:
             layout = QHBoxLayout(card)
         layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(8)
+        layout.setSpacing(7)
         return card, layout
+
+    def _selected_rtm_bundle(self, provider: str) -> str:
+        widgets = self._rtm_widgets[provider]
+        combo = widgets["combo"]
+        value = combo.currentData()
+        if value:
+            return str(value)
+        return RTM_FAMILIES[provider]["variants"][0][0]
+
+    def _rtm_variant_label(self, provider: str, bundle_id: str) -> str:
+        for bid, label in RTM_FAMILIES[provider]["variants"]:
+            if bid == bundle_id:
+                return label.split("（")[0]
+        return bundle_id
+
+    def _on_rtm_variant_changed(self, provider: str) -> None:
+        if self._ui_busy:
+            return
+        self._refresh_status()
+
+    def _install_selected_rtm(self, provider: str) -> None:
+        bundle_id = self._selected_rtm_bundle(provider)
+        self._start_task("install_bundle", bundle_id, _bundle_title(bundle_id))
+
+    def _uninstall_selected_rtm(self, provider: str) -> None:
+        bundle_id = self._selected_rtm_bundle(provider)
+        self._start_task("uninstall_bundle", bundle_id, _bundle_title(bundle_id))
 
     # ---------- settings / persistence ----------
     def _sync_advanced_fields(self) -> bool:
@@ -375,7 +528,7 @@ class ModelConfigDialog(QDialog):
             self.lbl_base_status.setText("状态：未安装")
             self.lbl_base_detail.setText("首次下载模型时会自动安装（约 3.59 GiB），安装一次供所有模型共享。")
             self.btn_install_base.setText("下载并安装运行环境")
-        self.btn_uninstall_base.setEnabled(self._worker is None and bool(base["installed"]))
+        self.btn_uninstall_base.setEnabled(not self._ui_busy and bool(base["installed"]))
 
         for bundle_id in BUNDLE_ORDER:
             widgets = self._bundle_widgets[bundle_id]
@@ -399,14 +552,54 @@ class ModelConfigDialog(QDialog):
                 widgets["install"].setText("下载并安装")
             widgets["status"].setText(text)
             widgets["local_edit"].setText(local)
-            if local:
-                widgets["local_edit"].setToolTip(local)
+            widgets["local_edit"].setToolTip(local if local else "未选择本地权重，使用已安装的在线模型")
+            widgets["local_clear"].setEnabled(not self._ui_busy and bool(local))
+            widgets["uninstall"].setEnabled(not self._ui_busy and installed)
+
+        for provider, family in RTM_FAMILIES.items():
+            widgets = self._rtm_widgets[provider]
+            combo = widgets["combo"]
+            installed_list = []
+            for bundle_id, _label in family["variants"]:
+                if self.manager.bundle_installed(bundle_id):
+                    info = self.manager.installed_info(bundle_id) or {}
+                    installed_list.append((str(info.get("installed_at") or ""), bundle_id, info))
+            installed_list.sort(key=lambda item: item[0])
+            active_bundle = installed_list[-1][1] if installed_list else ""
+            if active_bundle and provider not in self._rtm_synced:
+                index = combo.findData(active_bundle)
+                if index >= 0:
+                    combo.blockSignals(True)
+                    combo.setCurrentIndex(index)
+                    combo.blockSignals(False)
+                self._rtm_synced.add(provider)
+            selected_bundle = self._selected_rtm_bundle(provider)
+            selected_installed = self.manager.bundle_installed(selected_bundle)
+            manifest = self.manager.installed_info(selected_bundle) or {}
+            local = self.manager.custom_weight(selected_bundle, self.settings)
+            if selected_installed:
+                repo = str(manifest.get("repo_id") or "")
+                revision = str(manifest.get("revision") or "")[:10]
+                text = f"状态：已安装（{repo}@{revision}）" if repo else "状态：已安装"
+            elif active_bundle:
+                text = f"状态：未安装（当前生效版本：{self._rtm_variant_label(provider, active_bundle)}）"
             else:
-                widgets["local_edit"].setToolTip("未选择本地权重，使用已安装的在线模型或等待下载安装")
-            widgets["local_clear"].setEnabled(self._worker is None and bool(local))
-            widgets["uninstall"].setEnabled(self._worker is None and installed)
+                text = "状态：未安装"
+            if local:
+                text += " · 当前使用本地权重"
+                if not base["installed"] and not active_bundle:
+                    text += " · 使用本地权重前需下载共享运行环境"
+                elif base["installed"] and not self.manager.addon_installed("rtm"):
+                    text += " · 还需 RTM 姿态运行组件（重新打开弹窗或重新选择本地权重会提示安装）"
+            widgets["status"].setText(text)
+            widgets["local_edit"].setText(local)
+            widgets["local_edit"].setToolTip(local if local else "未选择本地权重，使用已安装的在线 RTM 模型")
+            widgets["install"].setText("重新下载/校验" if selected_installed else "下载并安装")
+            widgets["local_clear"].setEnabled(not self._ui_busy and bool(local))
+            widgets["uninstall"].setEnabled(not self._ui_busy and selected_installed)
 
     def _set_busy(self, busy: bool) -> None:
+        self._ui_busy = bool(busy)
         self.btn_install_base.setEnabled(not busy)
         self.btn_uninstall_base.setEnabled(not busy and self.manager.base_installed())
         for bundle_id in BUNDLE_ORDER:
@@ -419,31 +612,44 @@ class ModelConfigDialog(QDialog):
             widgets["local_clear"].setEnabled(
                 not busy and bool(self.manager.custom_weight(bundle_id, self.settings))
             )
+        for provider in RTM_FAMILIES:
+            widgets = self._rtm_widgets[provider]
+            widgets["combo"].setEnabled(not busy)
+            widgets["install"].setEnabled(not busy)
+            widgets["uninstall"].setEnabled(
+                not busy and self.manager.bundle_installed(self._selected_rtm_bundle(provider))
+            )
+            widgets["local_pick"].setEnabled(not busy)
+            widgets["local_clear"].setEnabled(
+                not busy and bool(self.manager.custom_weight(self._selected_rtm_bundle(provider), self.settings))
+            )
         self.edit_device.setEnabled(not busy)
         self.edit_yolo_conf.setEnabled(not busy)
         self.btn_cancel_task.setEnabled(busy)
-        self.btn_close.setEnabled(not busy)
+        # Closing remains allowed while a background task is running.
 
     # ---------- local weights ----------
     def _set_local_weight(self, bundle_id: str, path: str) -> None:
         path = (path or "").strip()
         if not path:
             return
-        setattr(self.settings, WEIGHT_ATTRS[bundle_id], path)
+        setattr(self.settings, _weight_attr(bundle_id), path)
         self._sync_advanced_fields()
         self._settings_dirty = True
         self._persist_settings()
 
     def _clear_local_weight(self, bundle_id: str) -> None:
-        attr = WEIGHT_ATTRS[bundle_id]
-        if self.manager.bundle_installed(bundle_id):
-            value = self.manager.bundle_primary_weight(bundle_id)
-        else:
-            value = ""
-        setattr(self.settings, attr, value)
+        setattr(self.settings, _weight_attr(bundle_id), "")
         self._sync_advanced_fields()
         self._settings_dirty = True
         self._persist_settings()
+
+    def _has_rtm_local_weight(self) -> bool:
+        for attr in RTM_WEIGHT_ATTRS.values():
+            value = str(getattr(self.settings, attr, "") or "").strip()
+            if value and os.path.isfile(value):
+                return True
+        return False
 
     def _pick_local_weight(self, bundle_id: str) -> None:
         if bundle_id == "sapiens2-pose-1b":
@@ -486,6 +692,23 @@ class ModelConfigDialog(QDialog):
             if path:
                 self._set_local_weight(bundle_id, path)
                 self._maybe_offer_base_runtime()
+        elif bundle_id in RTM_POSE_VARIANTS:
+            provider = RTM_POSE_VARIANTS[bundle_id]["provider"]
+            self._pick_rtm_local_weight(provider)
+
+    def _pick_rtm_local_weight(self, provider: str) -> None:
+        attr = RTM_WEIGHT_ATTRS[provider]
+        current = str(getattr(self.settings, attr, "") or "").strip()
+        start = os.path.dirname(current) if current and os.path.isfile(current) else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"选择 {provider.upper() if provider != 'rtmpose' else 'RTMPose'} 本地 ONNX 权重",
+            start,
+            "ONNX 模型 (*.onnx);;所有文件 (*.*)",
+        )
+        if path:
+            self._set_local_weight(RTM_FAMILIES[provider]["variants"][0][0], path)
+            self._maybe_offer_rtm_runtime()
 
     def _pick_recent_yolo(self, task: str) -> None:
         candidates = _recent_trained_weights()
@@ -520,18 +743,51 @@ class ModelConfigDialog(QDialog):
     def _maybe_offer_base_runtime(self) -> None:
         if self.manager.base_installed():
             return
-        if self._worker is not None and self._worker.isRunning():
+        if self.controller.is_busy():
             return
         if QMessageBox.question(
             self,
             "需要共享运行环境",
             "已选择本地权重。运行模型还需要下载并安装共享运行环境（约 3.59 GiB，所有模型通用）。\n是否现在下载安装？",
         ) == QMessageBox.Yes:
-            self._start_task("install_base")
+            self._start_task("install_base", title="共享运行环境")
 
-    # ---------- async tasks ----------
-    def _start_task(self, action: str, bundle_id: Optional[str] = None) -> None:
-        if self._worker is not None and self._worker.isRunning():
+    def _maybe_offer_rtm_addon(self) -> None:
+        if not self._has_rtm_local_weight() or self.controller.is_busy():
+            return
+        if not self.manager.base_installed():
+            self._maybe_offer_base_runtime()
+            return
+        if self.manager.addon_installed("rtm"):
+            return
+        if QMessageBox.question(
+            self,
+            "需要 RTM 姿态运行组件",
+            "使用本地 RTMO / RTMPose / RTMW 权重需要下载 RTM 姿态运行组件"
+            "（CPU ONNX Runtime + rtmlib，约 20 MB，不占显存）。\n是否现在下载安装？",
+        ) == QMessageBox.Yes:
+            self._start_task("install_addon", title="RTM 姿态运行组件")
+
+    def _maybe_offer_rtm_runtime(self) -> None:
+        if not self._has_rtm_local_weight():
+            return
+        if not self.manager.base_installed():
+            self._maybe_offer_base_runtime()
+            return
+        if not self.manager.addon_installed("rtm"):
+            self._maybe_offer_rtm_addon()
+
+    def _offer_missing_rtm_addon_on_open(self) -> None:
+        if not self.isVisible() or self.controller.is_busy():
+            return
+        if not self._has_rtm_local_weight():
+            return
+        if self.manager.base_installed() and not self.manager.addon_installed("rtm"):
+            self._maybe_offer_rtm_addon()
+
+    # ---------- async tasks (background controller) ----------
+    def _start_task(self, action: str, bundle_id: Optional[str] = None, title: str = "") -> None:
+        if self.controller.is_busy():
             return
         self._sync_advanced_fields()
         # UI-level guards / confirmations before spawning the worker.
@@ -539,18 +795,19 @@ class ModelConfigDialog(QDialog):
             if QMessageBox.question(
                 self,
                 "卸载模型",
-                f"将删除 {BUNDLE_TITLES.get(bundle_id, bundle_id)} 的模型文件与独立运行环境，"
+                f"将删除 {_bundle_title(bundle_id)} 的模型文件与独立运行环境，"
                 "其他模型和共享运行环境不受影响（已选择的本地权重路径会保留）。是否继续？",
             ) != QMessageBox.Yes:
                 return
         if action == "uninstall_base":
-            dependents = [bid for bid in BUNDLE_ORDER if self.manager.bundle_installed(bid)]
+            status = self.manager.status()["bundles"]
+            dependents = [bid for bid in CATALOG_BUNDLE_IDS if (status.get(bid) or {}).get("installed")]
             if dependents:
                 QMessageBox.information(
                     self,
                     "无法卸载运行环境",
                     "以下模型仍依赖共享运行环境，请先卸载它们：\n"
-                    + "\n".join(BUNDLE_TITLES.get(b, b) for b in dependents),
+                    + "\n".join(_bundle_title(b) for b in dependents),
                 )
                 return
             if QMessageBox.question(
@@ -562,16 +819,12 @@ class ModelConfigDialog(QDialog):
         self.progress.setValue(0)
         self.lbl_progress.setText("准备中...")
         self._set_busy(True)
-        worker = _RuntimeTaskWorker(self.manager, action, bundle_id, parent=self)
-        worker.progress.connect(self._on_progress)
-        worker.succeeded.connect(self._on_succeeded)
-        worker.failed.connect(self._on_failed)
-        self._worker = worker
-        worker.start()
+        if not self.controller.start(action, bundle_id, title=title):
+            self._set_busy(False)
 
     def _cancel_current(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
+        if self.controller.is_busy():
+            self.controller.cancel()
             self.btn_cancel_task.setEnabled(False)
             self.lbl_progress.setText("正在取消（等待当前分块结束并清理临时文件）...")
 
@@ -580,65 +833,72 @@ class ModelConfigDialog(QDialog):
             self.progress.setValue(max(0, min(1000, int(round(done * 1000.0 / total)))))
         self.lbl_progress.setText(message)
 
-    def _finish_worker(self) -> None:
-        worker = self._worker
-        self._worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self._set_busy(False)
-        self._refresh_status()
+    def _on_busy_changed(self, busy: bool) -> None:
+        if busy:
+            self._set_busy(True)
+            self.progress.setValue(self.controller.progress_percent())
+            last_message = self.controller.last_progress()[2]
+            if last_message:
+                self.lbl_progress.setText(last_message)
+        else:
+            self._set_busy(False)
+            self._refresh_status()
 
     def _on_succeeded(self, action: str, result) -> None:
-        self._finish_worker()
-        self._sync_advanced_fields()
-        self._persist_settings()
+        self._set_busy(False)
+        self._refresh_status()
         if action == "install_base":
             self.lbl_progress.setText("共享运行环境安装完成")
-            QMessageBox.information(self, "共享运行环境", "共享运行环境安装完成，所有模型可自动使用。")
+            if self.isVisible():
+                QMessageBox.information(self, "共享运行环境", "共享运行环境安装完成，所有模型可自动使用。")
+            if (
+                self.isVisible()
+                and self._has_rtm_local_weight()
+                and not self.manager.addon_installed("rtm")
+                and not self.controller.is_busy()
+            ):
+                self._maybe_offer_rtm_addon()
         elif action == "install_bundle":
             title = result.get("title", "") if isinstance(result, dict) else ""
             license_text = result.get("license", "") if isinstance(result, dict) else ""
             self.lbl_progress.setText(f"{title} 安装并自检完成")
-            QMessageBox.information(
-                self,
-                "模型安装完成",
-                f"{title} 已安装并通过自检，已自动配置使用。\n"
-                "如需改用其他权重，可在该模型卡片中点击“选择本地权重…”。\n"
-                f"许可: {license_text}",
-            )
+            if self.isVisible():
+                QMessageBox.information(
+                    self,
+                    "模型安装完成",
+                    f"{title} 已安装并通过自检，已自动配置使用。\n"
+                    "如需改用其他权重，可在该模型卡片中点击“选择本地权重…”。\n"
+                    f"许可: {license_text}",
+                )
+        elif action == "install_addon":
+            self.lbl_progress.setText("RTM 姿态运行组件安装完成")
+            if self.isVisible():
+                QMessageBox.information(
+                    self,
+                    "RTM 姿态运行组件",
+                    "RTM 姿态运行组件（CPU ONNX Runtime + rtmlib）已安装完成，本地 RTMO/RTMPose/RTMW 权重可使用。",
+                )
         elif action == "uninstall_bundle":
             self.lbl_progress.setText("模型已卸载")
         elif action == "uninstall_base":
             self.lbl_progress.setText("共享运行环境已卸载")
 
     def _on_failed(self, action: str, message: str) -> None:
-        self._finish_worker()
-        self._persist_settings()
+        self._set_busy(False)
+        self._refresh_status()
         self.lbl_progress.setText(f"操作失败/取消: {message}")
-        QMessageBox.warning(self, "模型配置操作失败", message)
+        if self.isVisible():
+            QMessageBox.warning(self, "模型配置操作失败", message)
 
-    # ---------- close handling ----------
-    def _worker_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
-
+    # ---------- close handling (never blocks on background tasks) ----------
     def accept(self) -> None:
-        if self._worker_running():
-            QMessageBox.information(self, "正在执行", "请先等待下载/安装任务完成，或点击“取消任务”。")
-            return
         self._finalize_settings()
         super().accept()
 
     def reject(self) -> None:
-        if self._worker_running():
-            QMessageBox.information(self, "正在执行", "请先等待下载/安装任务完成，或点击“取消任务”。")
-            return
         self._finalize_settings()
         super().reject()
 
     def closeEvent(self, event) -> None:
-        if self._worker_running():
-            QMessageBox.information(self, "正在执行", "请先等待下载/安装任务完成，或点击“取消任务”。")
-            event.ignore()
-            return
         self._finalize_settings()
         super().closeEvent(event)
