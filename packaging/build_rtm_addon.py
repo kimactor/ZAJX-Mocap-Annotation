@@ -37,19 +37,36 @@ ONNXRUNTIME_GPU_WHEEL_SHA256 = "89cfd71e1ba17a4668e8770e344f22cde64bfd70b2ad3d03
 
 def _download_wheels() -> None:
     os.makedirs(WHEEL_DIR, exist_ok=True)
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "download",
-        "--no-deps",
-        "--only-binary=:all:",
-        "--dest",
-        WHEEL_DIR,
-        *REQUIREMENTS,
-    ]
-    subprocess.run(cmd, check=True)
     wheel = os.path.join(WHEEL_DIR, "onnxruntime_gpu-1.22.0-cp312-cp312-win_amd64.whl")
+    pure_packages = ("rtmlib", "coloredlogs", "humanfriendly", "flatbuffers", "pyreadline3")
+    have_all = os.path.isfile(wheel) and all(
+        any(
+            name.startswith(package + "-") and name.endswith(".whl")
+            for name in os.listdir(WHEEL_DIR)
+        )
+        for package in pure_packages
+    )
+    if not have_all:
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "download",
+            "--no-deps",
+            "--only-binary=:all:",
+            "--python-version",
+            "3.12",
+            "--platform",
+            "win_amd64",
+            "--implementation",
+            "cp",
+            "--abi",
+            "cp312",
+            "--dest",
+            WHEEL_DIR,
+            *REQUIREMENTS,
+        ]
+        subprocess.run(cmd, check=True)
     if not os.path.isfile(wheel):
         raise SystemExit(f"missing wheel: {wheel}")
     digest = hashlib.sha256()

@@ -7,6 +7,7 @@ confirmed or rejected. Corrections are saved to an overlay project file.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from typing import Optional
 from PySide6.QtCore import QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -147,6 +149,11 @@ QFrame#mcrecSeparator { background: #334155; max-width: 1px; min-width: 1px; }
 QFrame#mcrecAiGroup { background: #0f172a; border: 1px solid #243247; border-radius: 6px; }
 QLabel#mcrecPoseGroupLabel { color: #67e8f9; font-weight: 600; }
 QLabel#mcrecObjectGroupLabel { color: #fbbf24; font-weight: 600; }
+QFrame#mcrecToolStrip { background: #0f172a; border: 1px solid #243247; border-radius: 6px; }
+QPushButton#mcrecToolBtn { padding: 4px 2px; font-size: 11px; text-align: center; }
+QPushButton#mcrecToolBtn:checked { background: #0e7490; border-color: #22d3ee; color: #ffffff; font-weight: 600; }
+QPushButton#mcrecToolBtn:disabled { color: #475569; border-color: #1e293b; background: #0f172a; }
+QLabel#mcrecZoomLabel { color: #94a3b8; font-size: 11px; padding: 0 4px; }
 """
 
 
@@ -232,6 +239,11 @@ class McrecReviewWindow(QMainWindow):
             parent=self,
         )
         self._hidden_sources: set[str] = set()
+        self._undo_stack: list[dict] = []
+        self._redo_stack: list[dict] = []
+        self._history_limit = 50
+        self._batch_undo_snapshot: Optional[dict] = None
+        self._tool_buttons: dict[str, QPushButton] = {}
 
         self.setWindowTitle("MCRec 多视角校对")
         icon = app_icon()
@@ -248,6 +260,7 @@ class McrecReviewWindow(QMainWindow):
         self.runtime_tasks.succeeded.connect(self._on_runtime_task_succeeded)
         self.runtime_tasks.failed.connect(self._on_runtime_task_failed)
         self._load_source_visibility()
+        self._refresh_action_buttons()
 
         settings = QSettings("LabelPaw", "LabelPaw")
         self._last_dir = str(settings.value("mcrec/last_dir", "") or "")
@@ -302,14 +315,14 @@ class McrecReviewWindow(QMainWindow):
         # Row 2: navigation + cameras + schema + layers
         row2 = QHBoxLayout()
         row2.setSpacing(6)
-        self.btnPrev = QPushButton("◀ 上一帧")
-        self.btnPrev.setToolTip("上一帧 (A)")
+        self.btnPrev = QPushButton("◀ 上一帧 (A)")
+        self.btnPrev.setToolTip(self._shortcut_tooltip("切到上一帧图像。", "A"))
         self.spinFrame = QSpinBox()
         self.spinFrame.setRange(0, 0)
         self.spinFrame.setFixedWidth(82)
         self.lblFrameTotal = QLabel("/ 0")
-        self.btnNext = QPushButton("下一帧 ▶")
-        self.btnNext.setToolTip("下一帧 (D)")
+        self.btnNext = QPushButton("下一帧 (D) ▶")
+        self.btnNext.setToolTip(self._shortcut_tooltip("切到下一帧图像。", "D"))
         row2.addWidget(self.btnPrev)
         row2.addWidget(self.spinFrame)
         row2.addWidget(self.lblFrameTotal)
@@ -352,12 +365,12 @@ class McrecReviewWindow(QMainWindow):
         lbl_data = QLabel("有数据帧跳转:")
         lbl_data.setStyleSheet("color: #cbd5e1;")
         lbl_data.setToolTip("任一相机该帧有原始 MCIS 骨架/物体检测，或 overlay 中有未弃用的人工/AI 新增建议，即算“有数据”")
-        self.btnFirstData = QPushButton("⏮ 首个有数据")
-        self.btnFirstData.setToolTip("跳到任一相机有数据的第一帧（Home）；若当前相机无数据自动切换到有数据的相机")
-        self.btnPrevData = QPushButton("◀ 上一有数据")
-        self.btnPrevData.setToolTip("向前跳到最近的有数据帧")
-        self.btnNextData = QPushButton("下一有数据 ▶")
-        self.btnNextData.setToolTip("向后跳到最近的有数据帧（Shift+Right）")
+        self.btnFirstData = QPushButton("⏮ 首个有数据 (Home)")
+        self.btnFirstData.setToolTip(self._shortcut_tooltip("跳到任一相机有数据的第一帧；若当前相机无数据自动切换到有数据的相机。", "Home"))
+        self.btnPrevData = QPushButton("◀ 上一有数据 (Shift+Left)")
+        self.btnPrevData.setToolTip(self._shortcut_tooltip("向前跳到最近的有数据帧。", "Shift+Left"))
+        self.btnNextData = QPushButton("下一有数据 (Shift+Right) ▶")
+        self.btnNextData.setToolTip(self._shortcut_tooltip("向后跳到最近的有数据帧。", "Shift+Right"))
         self.lblDataState = QLabel("当前帧：-")
         self.lblDataState.setStyleSheet("color: #94a3b8; font-size: 11px;")
         self.btnFirstData.setEnabled(False)
@@ -514,12 +527,19 @@ class McrecReviewWindow(QMainWindow):
         ai_row.addStretch(1)
         outer.addLayout(ai_row)
 
-        # Main area: canvas + side panel
+        # Main area: left quick tools + canvas + side panel
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(6)
         splitter.setStyleSheet("QSplitter::handle { background: #1e293b; }")
+        canvas_area = QWidget()
+        canvas_area_layout = QHBoxLayout(canvas_area)
+        canvas_area_layout.setContentsMargins(0, 0, 0, 0)
+        canvas_area_layout.setSpacing(6)
+        self.tool_strip = self._build_tool_strip()
+        canvas_area_layout.addWidget(self.tool_strip)
         self.canvas = FrameCanvas()
-        splitter.addWidget(self.canvas)
+        canvas_area_layout.addWidget(self.canvas, 1)
+        splitter.addWidget(canvas_area)
 
         panel = QWidget()
         panel.setMinimumWidth(340)
@@ -547,10 +567,12 @@ class McrecReviewWindow(QMainWindow):
         action_row.setSpacing(5)
         self.btnConfirm = QPushButton("确认 (C)")
         self.btnConfirm.setObjectName("mcrecPrimary")
+        self.btnConfirm.setToolTip(self._shortcut_tooltip("确认所选目标为真值。", "C"))
         self.btnReject = QPushButton("弃用 (X)")
         self.btnReject.setObjectName("mcrecDanger")
+        self.btnReject.setToolTip(self._shortcut_tooltip("弃用所选目标，不进入导出。", "X"))
         self.btnReset = QPushButton("重置 (U)")
-        self.btnReset.setToolTip("把状态重置为“待确认”，保留当前几何修改")
+        self.btnReset.setToolTip(self._shortcut_tooltip("把状态重置为“待确认”，保留当前几何修改。", "U"))
         self.btnRevert = QPushButton("恢复原始")
         self.btnRevert.setToolTip("清除该目标的人工/AI 修改并恢复 MCRec 原始预标注")
         action_row.addWidget(self.btnConfirm)
@@ -566,7 +588,7 @@ class McrecReviewWindow(QMainWindow):
         edit_row = QHBoxLayout()
         edit_row.setSpacing(6)
         self.btnAddBox = QPushButton("新增物体框")
-        self.btnAddBox.setToolTip("在画布上拖拽绘制新的物体框并填写类别名称；作为人工新增的待确认物体加入")
+        self.btnAddBox.setToolTip(self._shortcut_tooltip("在画布上拖拽绘制新的矩形物体框并填写类别名称；也可使用左侧快捷工具绘制多边形/旋转框/四边形。", "R"))
         self.btnAddBox.setEnabled(False)
         self.btnEditClass = QPushButton("改类别")
         self.btnEditClass.setToolTip("修改所选物体的类别名称；导出 YOLO 检测集时按类别名称合并")
@@ -592,10 +614,13 @@ class McrecReviewWindow(QMainWindow):
         joint_row.addWidget(self.btnPlaceJoint)
         panel_layout.addLayout(joint_row)
 
-        self.lblHint = QLabel("拖动关节 / 框角 / 框内修改 · A/D 切帧 · C 确认 · X 弃用 · Ctrl+S 保存")
+        self.lblHint = QLabel("滚轮缩放 · 中键/Space拖动平移 · R矩形/P多边形/O旋转框/Q四边形 · Ctrl+Z撤销 · Ctrl+Y重做 · Ctrl+S保存")
+        self.lblHint.setWordWrap(True)
         self.lblHint.setToolTip(
-            "画布：拖动关节、拖动框角缩放、拖动框内移动对象。\n"
-            "快捷键：A/D 切帧，C 确认，X 弃用，U 重置为待确认，Esc 取消关节放置，Ctrl+S 保存。"
+            "画布：滚轮以光标为中心缩放；按住鼠标中键拖动（或按住 Space + 左键拖动）平移放大后的图像。\n"
+            "拖动关节/框角/框内可修改；左侧快捷栏可直接点击工具与命令。\n"
+            "快捷键：A/D 切帧，C 确认，X 弃用，U 重置为待确认，Home/Shift+Left/Shift+Right 有数据帧跳转，R 矩形，P 多边形，O 旋转框，Q 四边形，\n"
+            "Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做，Ctrl+S 保存，Delete 删除选中建议，Ctrl+= / Ctrl+- 缩放，Ctrl+0 适应窗口，Esc 取消当前操作。"
         )
         self.lblHint.setStyleSheet("color: #64748b; font-size: 11px;")
         panel_layout.addWidget(self.lblHint)
@@ -606,9 +631,112 @@ class McrecReviewWindow(QMainWindow):
         splitter.setSizes([1000, 390])
         outer.addWidget(splitter, 1)
 
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(6)
         self.lblStatus = QLabel("就绪")
         self.lblStatus.setStyleSheet("color: #64748b; font-size: 11px;")
-        outer.addWidget(self.lblStatus)
+        bottom_row.addWidget(self.lblStatus, 1)
+        self.btnZoomOut = QPushButton("−")
+        self.btnZoomOut.setFixedWidth(28)
+        self.btnZoomOut.setToolTip("缩小画布（快捷键 Ctrl+-）")
+        self.lblZoom = QLabel("缩放 100%")
+        self.lblZoom.setObjectName("mcrecZoomLabel")
+        self.lblZoom.setMinimumWidth(78)
+        self.lblZoom.setAlignment(Qt.AlignCenter)
+        self.lblZoom.setToolTip("鼠标滚轮缩放画布；中键拖动或按住 Space+左键拖动平移；Ctrl+0 适应窗口")
+        self.btnZoomIn = QPushButton("+")
+        self.btnZoomIn.setFixedWidth(28)
+        self.btnZoomIn.setToolTip("放大画布（快捷键 Ctrl+=）")
+        self.btnZoomFit = QPushButton("适应")
+        self.btnZoomFit.setToolTip("适应窗口显示整张图（快捷键 Ctrl+0）")
+        bottom_row.addWidget(self.btnZoomOut)
+        bottom_row.addWidget(self.lblZoom)
+        bottom_row.addWidget(self.btnZoomIn)
+        bottom_row.addWidget(self.btnZoomFit)
+        outer.addLayout(bottom_row)
+
+    @staticmethod
+    def _shortcut_tooltip(detail: str, shortcut: str = "") -> str:
+        if shortcut:
+            return f"{detail}\n快捷键：{shortcut}"
+        return detail
+
+    def _build_tool_strip(self) -> QFrame:
+        strip = QFrame(objectName="mcrecToolStrip")
+        strip.setFixedWidth(78)
+        layout = QVBoxLayout(strip)
+        layout.setContentsMargins(5, 6, 5, 6)
+        layout.setSpacing(4)
+        title = QLabel("快捷工具")
+        title.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+        self._tool_group = QButtonGroup(self)
+        self._tool_group.setExclusive(True)
+
+        def add_tool(key: str, text: str, detail: str, shortcut: str) -> QPushButton:
+            button = QPushButton(text)
+            button.setObjectName("mcrecToolBtn")
+            button.setCheckable(True)
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            button.setToolTip(self._shortcut_tooltip(detail, shortcut))
+            button.clicked.connect(lambda checked=False, k=key: self._begin_tool(k))
+            self._tool_group.addButton(button)
+            layout.addWidget(button)
+            self._tool_buttons[key] = button
+            return button
+
+        self.btnToolSelect = add_tool(
+            "select", "选择\nEsc", "选择/移动/编辑已有目标；退出当前绘制工具。", "Esc"
+        )
+        self.btnToolSelect.setChecked(True)
+        self.btnToolRect = add_tool(
+            "rect", "矩形\nR", "在当前帧拖拽绘制矩形物体框并填写类别；作为人工新增待确认物体，支持撤销。", "R"
+        )
+        self.btnToolPolygon = add_tool(
+            "polygon", "多边形\nP",
+            "多边形物体框：左键依次添加顶点（至少 3 点）；点击起点、双击、回车或右键完成；Backspace 退点，Esc 取消。",
+            "P",
+        )
+        self.btnToolRotated = add_tool(
+            "rotated_box", "旋转框\nO",
+            "旋转框（OBB）：依次点击起点、终点确定一条边，再移动鼠标确定宽度并点击完成；适合细长/倾斜物体。",
+            "O",
+        )
+        self.btnToolQuad = add_tool(
+            "quad", "四边形\nQ", "四边形物体框：依次点击 4 个顶点完成标注。", "Q"
+        )
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #243247;")
+        layout.addWidget(sep)
+
+        self.btnSave = QPushButton("保存\nCtrl+S")
+        self.btnSave.setObjectName("mcrecToolBtn")
+        self.btnSave.setToolTip(self._shortcut_tooltip("保存当前校对项目（只写 overlay 项目文件，不改动录制目录）。", "Ctrl+S"))
+        layout.addWidget(self.btnSave)
+        self.btnUndo = QPushButton("撤销\nCtrl+Z")
+        self.btnUndo.setObjectName("mcrecToolBtn")
+        self.btnUndo.setToolTip(self._shortcut_tooltip("撤销上一步操作（回撤）。", "Ctrl+Z"))
+        self.btnUndo.setEnabled(False)
+        layout.addWidget(self.btnUndo)
+        self.btnRedo = QPushButton("重做\nCtrl+Y")
+        self.btnRedo.setObjectName("mcrecToolBtn")
+        self.btnRedo.setToolTip(self._shortcut_tooltip("重做已撤销的操作。", "Ctrl+Y / Ctrl+Shift+Z"))
+        self.btnRedo.setEnabled(False)
+        layout.addWidget(self.btnRedo)
+        self.btnDelete = QPushButton("删除\nDel")
+        self.btnDelete.setObjectName("mcrecToolBtn")
+        self.btnDelete.setToolTip(self._shortcut_tooltip("删除选中的新增/AI 建议目标（原始 MCIS 目标请用右侧“恢复原始”）。", "Delete"))
+        self.btnDelete.setEnabled(False)
+        layout.addWidget(self.btnDelete)
+        self.btnFitView = QPushButton("适应\nCtrl+0")
+        self.btnFitView.setObjectName("mcrecToolBtn")
+        self.btnFitView.setToolTip(self._shortcut_tooltip("适应窗口显示整张图。", "Ctrl+0"))
+        layout.addWidget(self.btnFitView)
+        layout.addStretch(1)
+        return strip
 
     def _separator(self) -> QFrame:
         line = QFrame()
@@ -644,6 +772,17 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.selectionChanged.connect(self._on_canvas_selection_changed)
         self.canvas.itemEdited.connect(self._on_item_edited)
         self.canvas.boxDrawn.connect(self._on_box_drawn)
+        self.canvas.shapeDrawn.connect(self._on_shape_drawn)
+        self.canvas.toolChanged.connect(self._on_tool_changed)
+        self.canvas.zoomChanged.connect(self._on_zoom_changed)
+        self.btnSave.clicked.connect(lambda: self._save_project(manual=True))
+        self.btnUndo.clicked.connect(self._undo)
+        self.btnRedo.clicked.connect(self._redo)
+        self.btnDelete.clicked.connect(self._delete_selected)
+        self.btnFitView.clicked.connect(lambda: self.canvas.reset_view())
+        self.btnZoomOut.clicked.connect(lambda: self.canvas.zoom_out())
+        self.btnZoomIn.clicked.connect(lambda: self.canvas.zoom_in())
+        self.btnZoomFit.clicked.connect(lambda: self.canvas.reset_view())
         self.actRtmo.triggered.connect(lambda: self._run_rtm_pose_current("rtmo"))
         self.actRtmpose.triggered.connect(lambda: self._run_rtm_pose_current("rtmpose"))
         self.actRtmw.triggered.connect(lambda: self._run_rtm_pose_current("rtmw"))
@@ -671,7 +810,20 @@ class McrecReviewWindow(QMainWindow):
         bind("U", lambda: self._set_selected_status(STATUS_PENDING, advance=False))
         bind("Escape", self._cancel_placement)
         bind("Ctrl+S", lambda: self._save_project(manual=True))
+        bind("R", lambda: self._begin_tool("rect"))
+        bind("P", lambda: self._begin_tool("polygon"))
+        bind("O", lambda: self._begin_tool("rotated_box"))
+        bind("Q", lambda: self._begin_tool("quad"))
+        bind("V", lambda: self._begin_tool("select"))
+        bind("Ctrl+Z", self._undo)
+        bind("Ctrl+Y", self._redo)
+        bind("Ctrl+Shift+Z", self._redo)
+        bind("Delete", self._delete_selected)
+        bind("Ctrl+=", lambda: self.canvas.zoom_in())
+        bind("Ctrl+-", lambda: self.canvas.zoom_out())
+        bind("Ctrl+0", lambda: self.canvas.reset_view())
         bind("Home", self._goto_first_data)
+        bind("Shift+Left", self._goto_prev_data)
         bind("Shift+Right", self._goto_next_data)
 
     # ---------- session/project lifecycle ----------
@@ -748,6 +900,11 @@ class McrecReviewWindow(QMainWindow):
         self.canvas.set_schema(self.schema)
         self._refresh_action_buttons()
         self._reload_view(keep_selection=False)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._batch_undo_snapshot = None
+        self._update_history_buttons()
+        self.canvas.reset_view()
         return True
 
     # ---------- schema/camera UI ----------
@@ -1083,6 +1240,8 @@ class McrecReviewWindow(QMainWindow):
         source_prefix = ""
         if normalize_source(item.source) != "mcrec":
             source_prefix = f"[{source_label(item.source)}] "
+        if item.kind == KIND_OBJECT and item.shape != "box":
+            source_prefix += f"[{FrameCanvas.shape_label(item.shape)}] "
         if item.score is None:
             score_text = "VLM"
         elif item.kind == KIND_SKELETON:
@@ -1190,7 +1349,7 @@ class McrecReviewWindow(QMainWindow):
     def _update_detail(self) -> None:
         item = self._item_by_id(self.selected_id)
         if item is None:
-            self.lblDetail.setText("未选中目标。点击画布或列表选择；拖动关节/框调整；C 确认，X 弃用。")
+            self.lblDetail.setText("未选中目标。点击画布或列表选择；滚轮缩放，拖动关节/框调整；C 确认，X 弃用。")
             self._refresh_joint_controls(None)
             self.btnConfirm.setEnabled(False)
             self.btnReject.setEnabled(False)
@@ -1198,6 +1357,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnRevert.setText("恢复原始")
             self.btnRevert.setEnabled(False)
             self.btnEditClass.setEnabled(False)
+            self.btnDelete.setEnabled(False)
             return
 
         status = STATUS_LABELS.get(item.status, item.status)
@@ -1206,6 +1366,8 @@ class McrecReviewWindow(QMainWindow):
             f"已选：{item.title}（{item.id}）",
             f"状态：{status}    修改：{'是' if item.edited else '否'}    来源：{source_text}",
         ]
+        if item.kind == KIND_OBJECT and item.shape != "box":
+            lines.append(f"形状：{self.canvas.shape_label(item.shape)}（{len(item.polygon)} 个顶点；导出 YOLO 检测时使用外接矩形）")
         if item.kind == KIND_SKELETON:
             total = max(len(item.keypoints or []), self.schema.kpt_count if self.schema else 0)
             present = sum(1 for p in (item.keypoints or []) if p is not None)
@@ -1232,6 +1394,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnRevert.setToolTip("清除该目标的人工/AI 修改并恢复 MCRec 原始预标注")
             has_overlay = self.project is not None and self.project.get_entry(item.id) is not None
             self.btnRevert.setEnabled(bool(has_overlay))
+        self.btnDelete.setEnabled(bool(item is not None and item.is_extra and not self._ai_busy and not self._export_active))
         self.btnEditClass.setEnabled(item.kind == KIND_OBJECT and not self._ai_busy and not self._export_active)
         self._refresh_joint_controls(item)
 
@@ -1295,13 +1458,32 @@ class McrecReviewWindow(QMainWindow):
         if cancelled:
             self.lblStatus.setText("已取消当前操作")
 
-    def _begin_add_box(self) -> None:
+    def _begin_tool(self, tool: str) -> None:
         if self._ai_busy or self.session is None or self.project is None or self.cam_id is None:
+            self._on_tool_changed(self.canvas.current_tool())
             return
         if self.canvas.placing_joint() is not None:
             self.canvas.cancel_place_joint()
-        self.canvas.begin_box_draw()
-        self.lblStatus.setText("新增物体框：在图像上按住左键拖拽绘制矩形，Esc 取消")
+        self.canvas.begin_tool(tool)
+        hints = {
+            "select": "选择工具：拖动关节/框角/框内修改已有目标；左侧快捷栏可选择标注形状",
+            "rect": "矩形框：在图像上按住左键拖拽绘制矩形，Esc 取消",
+            "polygon": "多边形：左键依次加点（≥3 点），点起点/双击/回车/右键完成，Backspace 退点，Esc 取消",
+            "rotated_box": "旋转框：依次点击起点、终点定边，再移动鼠标定宽度并点击完成，Esc 取消",
+            "quad": "四边形：依次点击 4 个顶点，Esc 取消",
+        }
+        self.lblStatus.setText(hints.get(tool, "选择标注工具"))
+
+    def _on_tool_changed(self, tool: str) -> None:
+        button = self._tool_buttons.get(tool)
+        if button is not None:
+            button.setChecked(True)
+
+    def _on_zoom_changed(self, percent: int) -> None:
+        self.lblZoom.setText(f"缩放 {int(percent)}%")
+
+    def _begin_add_box(self) -> None:
+        self._begin_tool("rect")
 
     def _next_manual_class_name(self) -> str:
         return str(QSettings("LabelPaw", "LabelPaw").value("mcrec/manual_class", "object") or "object")
@@ -1315,29 +1497,61 @@ class McrecReviewWindow(QMainWindow):
             return
         if x2 - x1 < 2.0 or y2 - y1 < 2.0:
             return
+        self._add_manual_object([x1, y1, x2, y2], shape="box", polygon=None)
+
+    def _on_shape_drawn(self, payload) -> None:
+        if self.session is None or self.project is None or self.cam_id is None or not isinstance(payload, dict):
+            return
+        shape = str(payload.get("shape") or "box")
+        if shape not in ("polygon", "rotated_box", "quad"):
+            shape = "box"
+        try:
+            bbox = [float(v) for v in (payload.get("bbox") or [])[:4]]
+        except (TypeError, ValueError):
+            return
+        if len(bbox) < 4 or bbox[2] - bbox[0] < 1.0 or bbox[3] - bbox[1] < 1.0:
+            return
+        points = payload.get("points") or []
+        if shape != "box" and len(points) < 3:
+            return
+        self._add_manual_object(bbox, shape=shape, polygon=points)
+
+    def _add_manual_object(self, bbox: list[float], shape: str = "box", polygon=None) -> None:
+        if self.session is None or self.project is None or self.cam_id is None:
+            return
         default_name = self._next_manual_class_name()
-        name, ok = QInputDialog.getText(self, "新增物体", "类别名称:", text=default_name)
+        shape_label = self.canvas.shape_label(shape) if shape != "box" else "物体"
+        name, ok = QInputDialog.getText(self, "新增物体", f"{shape_label}类别名称:", text=default_name)
         name = (name or "").strip()
         if not ok or not name:
             self.lblStatus.setText("已取消新增物体")
             return
         frame_index, cam_id = self.frame_index, self.cam_id
-        extra_id = self.project.add_extra(
-            KIND_OBJECT,
-            frame_index,
-            cam_id,
-            [x1, y1, x2, y2],
-            label=0,
-            label_name=name,
-            score=None,
-            source="manual",
-        )
+        snapshot = self._snapshot_project()
+        try:
+            extra_id = self.project.add_extra(
+                KIND_OBJECT,
+                frame_index,
+                cam_id,
+                bbox,
+                label=0,
+                label_name=name,
+                score=None,
+                source="manual",
+                shape=shape,
+                polygon=polygon,
+            )
+        except ValueError as exc:
+            self.lblStatus.setText(f"新增失败: {exc}")
+            return
+        self._commit_undo(snapshot, f"新增{self.canvas.shape_label(shape)}")
         QSettings("LabelPaw", "LabelPaw").setValue("mcrec/manual_class", name)
+        self._ensure_source_visible("manual")
         self._save_project()
         self._reload_view(keep_selection=True, select_id=extra_id)
         self._select_item(extra_id)
         extra = self._item_by_id(extra_id)
-        self.lblStatus.setText(f"已新增物体：{extra.title if extra else name}（待确认）")
+        self.lblStatus.setText(f"已新增{self.canvas.shape_label(shape)}：{extra.title if extra else name}（待确认）")
 
     def _edit_selected_class(self) -> None:
         item = self._item_by_id(self.selected_id)
@@ -1348,33 +1562,135 @@ class McrecReviewWindow(QMainWindow):
         name = (name or "").strip()
         if not ok or not name:
             return
+        snapshot = self._snapshot_project()
         self.project.apply_class_name(item.id, name)
+        self._commit_undo(snapshot, "修改类别")
         self._save_project()
         self._reload_view(keep_selection=True, select_id=item.id)
         self.lblStatus.setText(f"已修改类别: {item.title} -> {name}")
+
+    # ---------- undo / redo history ----------
+    def _snapshot_project(self) -> Optional[dict]:
+        if self.project is None:
+            return None
+        return copy.deepcopy(self.project.data)
+
+    def _commit_undo(self, snapshot: Optional[dict], label: str = "编辑") -> None:
+        if snapshot is None or self.project is None:
+            return
+        self._undo_stack.append({"label": label, "data": snapshot})
+        if len(self._undo_stack) > self._history_limit:
+            del self._undo_stack[: len(self._undo_stack) - self._history_limit]
+        self._redo_stack.clear()
+        self._update_history_buttons()
+
+    def _update_history_buttons(self) -> None:
+        if hasattr(self, "btnUndo"):
+            self.btnUndo.setEnabled(bool(self._undo_stack))
+        if hasattr(self, "btnRedo"):
+            self.btnRedo.setEnabled(bool(self._redo_stack))
+
+    def _restore_project_snapshot(self, snapshot: dict) -> None:
+        if self.project is None:
+            return
+        self.project.data = copy.deepcopy(snapshot)
+        self._save_project()
+        if self.session is not None:
+            self._reload_view(keep_selection=True)
+        self._update_history_buttons()
+        self._refresh_action_buttons()
+
+    def _history_busy(self) -> bool:
+        if self._ai_busy or self._export_active:
+            return True
+        if self._export_worker is not None and self._export_worker.isRunning():
+            return True
+        if self._batch_job is not None and self._batch_job.is_active():
+            return True
+        return False
+
+    def _undo(self) -> None:
+        if self.project is None or self.session is None:
+            return
+        if self._history_busy():
+            self.lblStatus.setText("任务运行中，暂不能撤销")
+            return
+        if not self._undo_stack:
+            self.lblStatus.setText("没有可撤销的操作")
+            return
+        entry = self._undo_stack.pop()
+        self._redo_stack.append({"label": entry["label"], "data": copy.deepcopy(self.project.data)})
+        self._restore_project_snapshot(entry["data"])
+        self.lblStatus.setText(f"已撤销：{entry['label']}")
+
+    def _redo(self) -> None:
+        if self.project is None or self.session is None:
+            return
+        if self._history_busy():
+            self.lblStatus.setText("任务运行中，暂不能重做")
+            return
+        if not self._redo_stack:
+            self.lblStatus.setText("没有可重做的操作")
+            return
+        entry = self._redo_stack.pop()
+        self._undo_stack.append({"label": entry["label"], "data": copy.deepcopy(self.project.data)})
+        self._restore_project_snapshot(entry["data"])
+        self.lblStatus.setText(f"已重做：{entry['label']}")
+
+    def _commit_batch_undo(self) -> None:
+        snapshot = self._batch_undo_snapshot
+        self._batch_undo_snapshot = None
+        if snapshot is None or self.project is None:
+            return
+        if snapshot.get("revision") != self.project.data.get("revision"):
+            self._commit_undo(snapshot, "批量预标注")
+
+    def _delete_selected(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None:
+            self.lblStatus.setText("未选中要删除的目标")
+            return
+        if not item.is_extra:
+            self.lblStatus.setText("原始 MCIS 目标不能删除；如需撤销修改请用右侧“恢复原始”")
+            return
+        self._revert_selected()
 
     # ---------- edits and status ----------
     def _on_item_edited(self, obs_id: str, payload: dict) -> None:
         item = self._item_by_id(obs_id)
         if item is None or self.project is None:
             return
+        snapshot = self._snapshot_project()
         try:
             bbox = payload.get("bbox")
             keypoints = payload.get("keypoints") if item.kind == KIND_SKELETON else None
             raw_keypoints = None
             if item.kind == KIND_SKELETON:
                 raw_keypoints = pad_keypoints(item.raw_keypoints, len(keypoints or []))
-            self.project.apply_geometry(
-                obs_id,
-                item.raw_bbox,
-                raw_keypoints,
-                bbox,
-                keypoints,
-                raw_has_keypoints=item.kind == KIND_SKELETON,
-            )
+            if item.is_extra and item.kind == KIND_OBJECT and (
+                item.shape in ("polygon", "rotated_box", "quad")
+                or payload.get("shape") in ("polygon", "rotated_box", "quad")
+                or payload.get("polygon")
+            ):
+                self.project.apply_extra_shape(
+                    obs_id,
+                    bbox if bbox is not None else item.bbox,
+                    polygon=payload.get("polygon"),
+                    shape=payload.get("shape") or item.shape,
+                )
+            else:
+                self.project.apply_geometry(
+                    obs_id,
+                    item.raw_bbox,
+                    raw_keypoints,
+                    bbox,
+                    keypoints,
+                    raw_has_keypoints=item.kind == KIND_SKELETON,
+                )
         except (KeyError, TypeError, ValueError) as exc:
             self.lblStatus.setText(f"保存修改失败: {exc}")
             return
+        self._commit_undo(snapshot, "修改几何")
         self._save_project()
         self._reload_view(keep_selection=True, select_id=obs_id)
         self.lblStatus.setText(f"已记录修改（{STATUS_LABELS[STATUS_PENDING]}）: {item.title}")
@@ -1386,7 +1702,9 @@ class McrecReviewWindow(QMainWindow):
         if item.status == status and status != STATUS_PENDING:
             return
         obs_id = item.id
+        snapshot = self._snapshot_project()
         self.project.apply_status(obs_id, status)
+        self._commit_undo(snapshot, f"标记为{STATUS_LABELS.get(status, status)}")
         self._save_project()
         if status == STATUS_PENDING:
             self._reload_view(keep_selection=True, select_id=obs_id)
@@ -1418,11 +1736,14 @@ class McrecReviewWindow(QMainWindow):
             )
             if reply != QMessageBox.Yes:
                 return
+        snapshot = self._snapshot_project()
         changed = 0
         for item in targets:
             if item.status != STATUS_CONFIRMED:
                 self.project.apply_status(item.id, STATUS_CONFIRMED)
                 changed += 1
+        if changed:
+            self._commit_undo(snapshot, "确认本帧全部目标")
         self._save_project()
         self._reload_view(keep_selection=True, select_id=self.selected_id)
         self.lblStatus.setText(f"已确认本相机本帧 {changed} 个目标")
@@ -1440,7 +1761,9 @@ class McrecReviewWindow(QMainWindow):
                 )
                 if reply != QMessageBox.Yes:
                     return
+            snapshot = self._snapshot_project()
             self.project.remove_extra(item.id)
+            self._commit_undo(snapshot, "删除建议")
             self._save_project()
             self.selected_id = None
             self.canvas.set_selected(None)
@@ -1449,7 +1772,9 @@ class McrecReviewWindow(QMainWindow):
             self.lblStatus.setText(f"已删除预标注建议: {item.title}")
             return
         obs_id = item.id
+        snapshot = self._snapshot_project()
         self.project.reset_item(obs_id)
+        self._commit_undo(snapshot, "恢复原始")
         self._save_project()
         self._reload_view(keep_selection=True, select_id=obs_id)
         self.lblStatus.setText(f"已恢复 MCRec 原始预标注: {item.title}")
@@ -1475,6 +1800,12 @@ class McrecReviewWindow(QMainWindow):
         self.btnNextData.setEnabled(can_ai)
         item = self._item_by_id(self.selected_id)
         self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
+        for button in self._tool_buttons.values():
+            button.setEnabled(can_ai)
+        if not can_ai and self.canvas.is_drawing_box():
+            self.canvas.cancel_box_draw()
+        self.btnSave.setEnabled(bool(has_session and not export_running))
+        self.btnDelete.setEnabled(bool(item is not None and item.is_extra and not self._ai_busy and not self._export_active))
         self.editQuery.setEnabled(can_ai)
         self.btnModelConfig.setEnabled(not self._ai_busy and not export_running)
         self._update_model_service_controls()
@@ -1845,12 +2176,14 @@ class McrecReviewWindow(QMainWindow):
             QMessageBox.warning(self, "无法启动 Sapiens2", str(exc))
 
     def _apply_sapiens2_result(self, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
+        history_snapshot = self._snapshot_project()
         try:
             applied, skipped = apply_sapiens2_result(self.project, snapshot, result)
         except ValueError as exc:
             self._on_ai_failed("Sapiens2 预标注", str(exc))
             return
         if applied:
+            self._commit_undo(history_snapshot, "Sapiens2 重标")
             self._ensure_relabel_display_sources("sapiens2")
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
@@ -1893,11 +2226,14 @@ class McrecReviewWindow(QMainWindow):
             QMessageBox.warning(self, "无法启动 LocateAnything3B", str(exc))
 
     def _apply_locateanything_result(self, result, frame_index: int, cam_id: int, categories: list[str]) -> None:
+        history_snapshot = self._snapshot_project()
         try:
             added, removed = apply_locateanything_result(self.project, result, frame_index, cam_id, categories)
         except ValueError as exc:
             self._on_ai_failed("LocateAnything3B 预标注", str(exc))
             return
+        if added or removed:
+            self._commit_undo(history_snapshot, "LocateAnything3B 粗标")
         if added:
             self._ensure_source_visible("locateanything")
             self._save_project()
@@ -1938,6 +2274,7 @@ class McrecReviewWindow(QMainWindow):
 
     def _apply_yolo_result(self, task: str, result, frame_index: int, cam_id: int) -> None:
         title = "YOLO 检测 预标注" if task == "detect" else "YOLO 姿态 预标注"
+        history_snapshot = self._snapshot_project()
         try:
             if task == "detect":
                 added, removed = apply_yolo_detect_result(self.project, result, frame_index, cam_id)
@@ -1949,6 +2286,8 @@ class McrecReviewWindow(QMainWindow):
         except ValueError as exc:
             self._on_ai_failed(title, str(exc))
             return
+        if added or removed:
+            self._commit_undo(history_snapshot, "YOLO 检测预标注" if task == "detect" else "YOLO 姿态预标注")
         if added:
             self._ensure_source_visible("yolo_detect" if task == "detect" else "yolo_pose")
             self._save_project()
@@ -2008,12 +2347,14 @@ class McrecReviewWindow(QMainWindow):
 
     def _apply_rtm_pose_result(self, provider: str, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
         provider_label = {"rtmpose": "RTMPose", "rtmw": "RTMW"}.get(provider, provider)
+        history_snapshot = self._snapshot_project()
         try:
             applied, skipped = apply_sapiens2_result(self.project, snapshot, result, source=provider)
         except ValueError as exc:
             self._on_ai_failed(f"{provider_label} 预标注", str(exc))
             return
         if applied:
+            self._commit_undo(history_snapshot, f"{provider_label} 重标")
             self._ensure_relabel_display_sources(provider)
             self._save_project()
         if self.session is not None and self.frame_index == frame_index and self.cam_id == cam_id:
@@ -2026,6 +2367,7 @@ class McrecReviewWindow(QMainWindow):
         self._maybe_auto_release_model()
 
     def _apply_rtmo_result(self, snapshot: dict, result, frame_index: int, cam_id: int) -> None:
+        history_snapshot = self._snapshot_project()
         try:
             updated, added, removed, skipped = apply_rtmo_result(
                 self.project, snapshot, result, frame_index, cam_id
@@ -2034,6 +2376,7 @@ class McrecReviewWindow(QMainWindow):
             self._on_ai_failed("RTMO 预标注", str(exc))
             return
         if updated or added or removed:
+            self._commit_undo(history_snapshot, "RTMO 重标")
             if updated:
                 self._ensure_relabel_display_sources("rtmo")
             else:
@@ -2176,6 +2519,7 @@ class McrecReviewWindow(QMainWindow):
             f"批量预标注开始: 帧 {options['start_frame']}~{options['end_frame']}，"
             f"相机 {','.join(str(c) for c in options['cameras'])}，共 {job.total_tasks} 个任务"
         )
+        self._batch_undo_snapshot = self._snapshot_project()
         job.start()
         return True
 
@@ -2231,6 +2575,7 @@ class McrecReviewWindow(QMainWindow):
         self._cleanup_batch_ui()
         self.model_service.stop(silent=True)
         self._update_model_service_controls()
+        self._commit_batch_undo()
         if self.session is not None:
             self._reload_view(keep_selection=True)
         rtm_updated = (
@@ -2252,6 +2597,7 @@ class McrecReviewWindow(QMainWindow):
         self.model_service.stop(silent=True)
         self._update_model_service_controls()
         self._save_project()
+        self._commit_batch_undo()
         if self.session is not None:
             self._reload_view(keep_selection=True)
         self.lblStatus.setText(f"批量预标注失败: {message.splitlines()[0]}")
@@ -2271,6 +2617,7 @@ class McrecReviewWindow(QMainWindow):
         self._cleanup_batch_ui()
         self._update_model_service_controls()
         self._save_project()
+        self._commit_batch_undo()
         if self.session is not None:
             self._reload_view(keep_selection=True)
         rtm_updated = (

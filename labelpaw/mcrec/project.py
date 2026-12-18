@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -54,6 +55,21 @@ def _round_keypoints(keypoints: list[Optional[list[float]]]) -> list[Optional[li
             rounded.append(None)
         else:
             rounded.append([round(float(point[0]), 3), round(float(point[1]), 3), round(float(point[2]), 4)])
+    return rounded
+
+
+def _round_polygon(points: list[Any]) -> list[list[float]]:
+    rounded: list[list[float]] = []
+    for point in points or []:
+        if point is None:
+            continue
+        try:
+            x, y = float(point[0]), float(point[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        rounded.append([round(x, 3), round(y, 3)])
     return rounded
 
 
@@ -112,6 +128,8 @@ class ReviewItem:
     source: str = "mcrec"
     is_extra: bool = False
     global_person_id: Any = None
+    shape: str = "box"
+    polygon: list[list[float]] = field(default_factory=list)
 
     @property
     def is_skeleton(self) -> bool:
@@ -361,10 +379,18 @@ class OverlayProject:
         score: Optional[float] = None,
         source: str = "",
         title: Optional[str] = None,
+        shape: str = "box",
+        polygon: Optional[list[Any]] = None,
     ) -> str:
         """Add a model/human-created detection that has no raw MCRec observation."""
         if kind not in (KIND_OBJECT, KIND_SKELETON):
             raise ValueError(f"unknown extra kind: {kind}")
+        shape_key = str(shape or "box").strip().lower()
+        if shape_key not in ("box", "polygon", "rotated_box", "quad"):
+            shape_key = "box"
+        polygon_points = _round_polygon(polygon or [])
+        if shape_key != "box" and len(polygon_points) < 3:
+            raise ValueError("non-rectangle shape requires at least 3 points")
         seq = int(self.data.get("next_extra_seq", 1))
         self.data["next_extra_seq"] = seq + 1
         extra_id = f"extra:{kind}:{int(frame_index)}:{int(cam_id)}:{seq}"
@@ -374,6 +400,8 @@ class OverlayProject:
             "frame_index": int(frame_index),
             "cam_id": int(cam_id),
             "bbox": _round_bbox(bbox),
+            "shape": shape_key,
+            "polygon": polygon_points if shape_key != "box" else None,
             "keypoints": _round_keypoints(keypoints) if kind == KIND_SKELETON and keypoints is not None else None,
             "label": label,
             "label_name": label_name,
@@ -389,6 +417,27 @@ class OverlayProject:
         self._bump_revision(entry)
         self.extras[extra_id] = entry
         return extra_id
+
+    def apply_extra_shape(
+        self,
+        obs_id: str,
+        bbox: list[float],
+        polygon: Optional[list[Any]] = None,
+        shape: Optional[str] = None,
+    ) -> None:
+        """Update geometry of a manual polygon/rotated/quad (or box) extra."""
+        if obs_id not in self.extras:
+            return
+        entry = copy.deepcopy(self.extras[obs_id])
+        entry["bbox"] = _round_bbox(bbox)
+        if shape:
+            entry["shape"] = str(shape)
+        if polygon is not None:
+            entry["polygon"] = _round_polygon(polygon)
+        entry["edited"] = True
+        entry["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        self._bump_revision(entry)
+        self.extras[obs_id] = entry
 
     def remove_extras(
         self,
@@ -601,6 +650,8 @@ def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayP
                     class_name=str(class_name) if class_name not in (None, "") else None,
                     source=str(entry.get("source") or "extra"),
                     is_extra=True,
+                    shape=str(entry.get("shape") or "box"),
+                    polygon=[[float(v) for v in p[:2]] for p in (entry.get("polygon") or []) if isinstance(p, (list, tuple)) and len(p) >= 2],
                 )
             )
 

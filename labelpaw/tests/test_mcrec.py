@@ -3135,6 +3135,273 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             self.assertEqual((results[0].train_images, results[0].val_images), (1, 0))
             self.assertTrue(os.path.isfile(os.path.join(out_dir, "data.yaml")))
 
+    def test_canvas_wheel_zoom_pan_and_fit(self):
+        from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent, QWheelEvent
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            canvas = window.canvas
+            try:
+                canvas._update_layout()
+                self.assertEqual(canvas.zoom_percent(), 100)
+                anchor = QPointF(canvas.width() * 0.6, canvas.height() * 0.4)
+                image_before = canvas._to_image(anchor)
+                wheel = QWheelEvent(
+                    anchor,
+                    QPointF(canvas.mapToGlobal(anchor.toPoint())),
+                    QPoint(0, 0),
+                    QPoint(0, 240),
+                    Qt.NoButton,
+                    Qt.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                canvas.wheelEvent(wheel)
+                self.app.processEvents()
+                self.assertGreater(canvas.zoom_percent(), 130)
+                self.assertIn("%", window.lblZoom.text())
+                image_after = canvas._to_image(anchor)
+                # Zoom is anchored at the mouse position.
+                self.assertAlmostEqual(image_after.x(), image_before.x(), places=2)
+                self.assertAlmostEqual(image_after.y(), image_before.y(), places=2)
+
+                # Middle-button drag pans the zoomed view.
+                start = QPointF(canvas.width() * 0.5, canvas.height() * 0.5)
+                end = start + QPointF(30.0, 20.0)
+                press = QMouseEvent(QEvent.MouseButtonPress, start, canvas.mapToGlobal(start.toPoint()), Qt.MiddleButton, Qt.MiddleButton, Qt.NoModifier)
+                move = QMouseEvent(QEvent.MouseMove, end, canvas.mapToGlobal(end.toPoint()), Qt.NoButton, Qt.MiddleButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, end, canvas.mapToGlobal(end.toPoint()), Qt.MiddleButton, Qt.NoButton, Qt.NoModifier)
+                pan_before = QPointF(canvas._pan)
+                canvas.mousePressEvent(press)
+                canvas.mouseMoveEvent(move)
+                canvas.mouseReleaseEvent(release)
+                self.assertAlmostEqual(canvas._pan.x() - pan_before.x(), 30.0, delta=1.0)
+                self.assertAlmostEqual(canvas._pan.y() - pan_before.y(), 20.0, delta=1.0)
+
+                # Dragging at non-100% zoom still maps to image pixels.
+                canvas.reset_view()
+                canvas.zoom_by(2.0, canvas._to_view(18.0, 20.0))
+                self.app.processEvents()
+                self.assertGreater(canvas.zoom_percent(), 150)
+                obj_id = "obj:0:0:3:0"
+                base_bbox = list(window._item_by_id(obj_id).bbox)
+                start = canvas._to_view(14.0, 17.0)
+                end = canvas._to_view(18.0, 20.0)
+                press = QMouseEvent(QEvent.MouseButtonPress, start, canvas.mapToGlobal(start.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                move = QMouseEvent(QEvent.MouseMove, end, canvas.mapToGlobal(end.toPoint()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, end, canvas.mapToGlobal(end.toPoint()), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+                canvas.mousePressEvent(press)
+                canvas.mouseMoveEvent(move)
+                canvas.mouseReleaseEvent(release)
+                self.app.processEvents()
+                moved = window._item_by_id(obj_id).bbox
+                self.assertAlmostEqual(moved[0], base_bbox[0] + 4.0, places=2)
+                self.assertAlmostEqual(moved[1], base_bbox[1] + 3.0, places=2)
+                self.assertTrue(window.btnUndo.isEnabled())
+                window._undo()
+                self.assertEqual(window._item_by_id(obj_id).bbox, base_bbox)
+
+                # Ctrl+0 / fit resets zoom and pan.
+                canvas.reset_view()
+                self.app.processEvents()
+                self.assertEqual(canvas.zoom_percent(), 100)
+                self.assertEqual((canvas._pan.x(), canvas._pan.y()), (0.0, 0.0))
+                self.assertEqual(window.lblZoom.text(), "缩放 100%")
+            finally:
+                self.close_after_test(window)
+
+    def test_undo_redo_status_revert_and_manual_box(self):
+        from unittest import mock as umock
+
+        from PySide6.QtWidgets import QInputDialog
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            try:
+                sk_id = "sk:0:0:7:0"
+                window._select_item(sk_id)
+                item = window._item_by_id(sk_id)
+                edited_kps = [list(p) if p is not None else None for p in item.keypoints]
+                edited_kps[0] = [55.0, 44.0, 0.9]
+                new_bbox = [12.0, 9.0, 42.0, 42.0]
+                window._on_item_edited(sk_id, {"bbox": new_bbox, "keypoints": edited_kps})
+                self.assertEqual(window._item_by_id(sk_id).bbox, new_bbox)
+
+                # Confirm -> undo/redo status.
+                window._set_selected_status(STATUS_CONFIRMED, advance=False)
+                self.assertEqual(window._item_by_id(sk_id).status, STATUS_CONFIRMED)
+                window._undo()
+                self.assertEqual(window._item_by_id(sk_id).status, STATUS_PENDING)
+                window._redo()
+                self.assertEqual(window._item_by_id(sk_id).status, STATUS_CONFIRMED)
+
+                # Revert original clears edits; undo restores them.
+                window._select_item(sk_id)
+                window._revert_selected()
+                self.assertEqual(window._item_by_id(sk_id).bbox, [10.0, 8.0, 40.0, 40.0])
+                window._undo()
+                self.assertEqual(window._item_by_id(sk_id).bbox, new_bbox)
+                self.assertEqual(window._item_by_id(sk_id).keypoints[0][0], 55.0)
+
+                # Manual box add + class edit are undoable.
+                with umock.patch.object(QInputDialog, "getText", return_value=("cone", True)):
+                    window._on_box_drawn([5.0, 6.0, 25.0, 26.0])
+                self.app.processEvents()
+                boxes = [it for it in window.items if it.is_extra and it.shape == "box"]
+                self.assertEqual(len(boxes), 1)
+                window._select_item(boxes[0].id)
+                with umock.patch.object(QInputDialog, "getText", return_value=("pillar", True)):
+                    window._edit_selected_class()
+                self.app.processEvents()
+                self.assertEqual(window._item_by_id(boxes[0].id).class_name, "pillar")
+                window._undo()
+                self.assertEqual(window._item_by_id(boxes[0].id).class_name, "cone")
+                window._undo()
+                self.assertFalse(any(it.is_extra and it.shape == "box" for it in window.items))
+                window._redo()
+                self.assertTrue(any(it.is_extra and it.shape == "box" for it in window.items))
+                self.assertIn("Ctrl+Z", window.btnUndo.text())
+                self.assertIn("Ctrl+S", window.btnSave.text())
+                self.assertIn("Ctrl+Y", window.btnRedo.text())
+            finally:
+                self.close_after_test(window)
+
+    def test_manual_polygon_rotated_quad_tools_and_undo_redo(self):
+        from unittest import mock as umock
+
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QInputDialog
+
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            self.app.processEvents()
+            canvas = window.canvas
+
+            def click(x, y):
+                pos = canvas._to_view(x, y)
+                press = QMouseEvent(QEvent.MouseButtonPress, pos, canvas.mapToGlobal(pos.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, pos, canvas.mapToGlobal(pos.toPoint()), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+                canvas.mousePressEvent(press)
+                canvas.mouseReleaseEvent(release)
+                self.app.processEvents()
+
+            def drag_inside(x1, y1, x2, y2):
+                p1 = canvas._to_view(x1, y1)
+                p2 = canvas._to_view(x2, y2)
+                press = QMouseEvent(QEvent.MouseButtonPress, p1, canvas.mapToGlobal(p1.toPoint()), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+                move = QMouseEvent(QEvent.MouseMove, p2, canvas.mapToGlobal(p2.toPoint()), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+                release = QMouseEvent(QEvent.MouseButtonRelease, p2, canvas.mapToGlobal(p2.toPoint()), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+                canvas.mousePressEvent(press)
+                canvas.mouseMoveEvent(move)
+                canvas.mouseReleaseEvent(release)
+                self.app.processEvents()
+
+            try:
+                self.assertIn("P", window.btnToolPolygon.text())
+                self.assertIn("Ctrl+Z", window.btnUndo.text())
+                self.assertIn("快捷键", window.btnToolPolygon.toolTip())
+                self.assertIn("R", window.btnAddBox.toolTip())
+
+                # Polygon: 3 clicks + finish.
+                window._begin_tool("polygon")
+                self.assertEqual(canvas.current_tool(), "polygon")
+                click(10, 10)
+                click(50, 12)
+                click(30, 45)
+                with umock.patch.object(QInputDialog, "getText", return_value=("poly", True)):
+                    self.assertTrue(canvas.finish_current_shape())
+                self.app.processEvents()
+                poly_items = [it for it in window.items if it.is_extra and it.shape == "polygon"]
+                self.assertEqual(len(poly_items), 1)
+                poly = poly_items[0]
+                self.assertEqual(len(poly.polygon), 3)
+                self.assertEqual(window.project.extras[poly.id]["shape"], "polygon")
+                self.assertEqual(len(window.project.extras[poly.id]["polygon"]), 3)
+                self.assertTrue(window.btnUndo.isEnabled())
+
+                # Move polygon, then verify undo/redo across move + add.
+                base_bbox = list(poly.bbox)
+                base_polygon = [list(p) for p in poly.polygon]
+                window._select_item(poly.id)
+                drag_inside(25, 20, 30, 25)
+                moved = window._item_by_id(poly.id)
+                self.assertAlmostEqual(moved.bbox[0], base_bbox[0] + 5.0, delta=1.0)
+                self.assertAlmostEqual(moved.polygon[0][0], base_polygon[0][0] + 5.0, delta=1.0)
+                window._undo()
+                restored_pos = window._item_by_id(poly.id)
+                self.assertAlmostEqual(restored_pos.polygon[0][0], base_polygon[0][0], delta=1.0)
+                self.assertTrue(window.btnRedo.isEnabled())
+                window._undo()
+                self.assertFalse(any(it.is_extra and it.shape == "polygon" for it in window.items))
+                window._redo()
+                self.assertTrue(any(it.is_extra and it.shape == "polygon" for it in window.items))
+                window._redo()
+                moved_again = next(it for it in window.items if it.is_extra and it.shape == "polygon")
+                self.assertAlmostEqual(moved_again.polygon[0][0], base_polygon[0][0] + 5.0, delta=1.0)
+
+                # Rotated box: p1, p2, then width click.
+                window._begin_tool("rotated_box")
+                click(10, 10)
+                click(40, 10)
+                with umock.patch.object(QInputDialog, "getText", return_value=("rot", True)):
+                    click(10, 30)
+                self.app.processEvents()
+                rot_items = [it for it in window.items if it.is_extra and it.shape == "rotated_box"]
+                self.assertEqual(len(rot_items), 1)
+                self.assertEqual(len(rot_items[0].polygon), 4)
+                self.assertEqual(rot_items[0].status, STATUS_PENDING)
+
+                # Quadrilateral: 4 clicks.
+                window._begin_tool("quad")
+                click(12, 12)
+                click(30, 12)
+                click(34, 34)
+                with umock.patch.object(QInputDialog, "getText", return_value=("quad", True)):
+                    click(10, 32)
+                self.app.processEvents()
+                quad_items = [it for it in window.items if it.is_extra and it.shape == "quad"]
+                self.assertEqual(len(quad_items), 1)
+                self.assertEqual(len(quad_items[0].polygon), 4)
+                self.assertIn("四边形", window._list_text(quad_items[0]))
+
+                # Delete selected extra and undo restore.
+                window._select_item(quad_items[0].id)
+                window.btnDelete.click()
+                self.app.processEvents()
+                self.assertFalse(any(it.is_extra and it.shape == "quad" for it in window.items))
+                window._undo()
+                self.assertTrue(any(it.is_extra and it.shape == "quad" for it in window.items))
+
+                saved = OverlayProject(project_path)
+                shapes = {entry.get("shape") for entry in saved.extras.values() if entry.get("source") == "manual"}
+                self.assertTrue({"polygon", "rotated_box", "quad"}.issubset(shapes))
+            finally:
+                self.close_after_test(window)
+
+    def close_after_test(self, window):
+        window.close()
+        window.deleteLater()
+        self.app.processEvents()
+
     def test_canvas_drag_keypoint_bbox_and_move(self):
         from PySide6.QtCore import QEvent, QPointF, Qt
         from PySide6.QtGui import QMouseEvent
