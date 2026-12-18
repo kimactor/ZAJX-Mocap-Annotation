@@ -17,6 +17,7 @@ scratch/
 weights/
 datasets/
 models/
+data/
 
 # PyInstaller 输出
 build/

@@ -680,6 +680,349 @@ class SkeletonSequenceAndDtwTests(unittest.TestCase):
             prepare_sequence([])
 
 
+class RuntimeManagerTests(unittest.TestCase):
+    def _start_server(self, root: str):
+        import http.server
+        import threading
+
+        root_abs = os.path.abspath(root)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                rel = self.path.split("?", 1)[0].lstrip("/")
+                target = os.path.abspath(os.path.join(root_abs, rel.replace("/", os.sep)))
+                if not target.startswith(root_abs + os.sep) or not os.path.isfile(target):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                with open(target, "rb") as handle:
+                    data = handle.read()
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start = int(rng[6:].split("-", 1)[0])
+                    part = data[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, server.server_address[1]
+
+    def _build_fixture(self, root: str) -> tuple[str, dict]:
+        import hashlib
+        import zipfile
+
+        # Base runtime archive (small fake python.exe + marker).
+        rt_dir = os.path.join(root, "build_rt")
+        os.makedirs(rt_dir, exist_ok=True)
+        fake = "fake-python-exe"
+        with open(os.path.join(rt_dir, "python.exe"), "w", encoding="utf-8") as f:
+            f.write(fake)
+        rt_zip = os.path.join(root, "serve", "Maxjin", "labelpaw-runtime-base", "master", "rt.zip")
+        os.makedirs(os.path.dirname(rt_zip), exist_ok=True)
+        with zipfile.ZipFile(rt_zip, "w") as zf:
+            zf.write(os.path.join(rt_dir, "python.exe"), "python.exe")
+            zf.writestr("marker.txt", "ok")
+        with open(rt_zip, "rb") as handle:
+            rt_bytes = handle.read()
+        rt_sha = hashlib.sha256(rt_bytes).hexdigest()
+        runtime_manifest = {
+            "schema": 1,
+            "runtime_id": "py312-torch271-cu128",
+            "archive": "rt.zip",
+            "archive_size": len(rt_bytes),
+            "archive_sha256": rt_sha,
+        }
+        self._dump_text(
+            os.path.join(root, "serve", "Maxjin", "labelpaw-runtime-base", "master", "runtime_manifest.json"),
+            json.dumps(runtime_manifest),
+        )
+        # Bundle payload files on official-like repos.
+        def put_file(repo: str, rev: str, remote: str, local: str, content: bytes) -> dict:
+            exp = os.path.join(root, "serve", repo, rev, remote)
+            os.makedirs(os.path.dirname(exp), exist_ok=True)
+            with open(exp, "wb") as f:
+                f.write(content)
+            return {"remote": remote, "local": local, "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+
+        sap_file = put_file("facebook/sapiens2-pose-1b", "sapRev", "r/w.safetensors", "weights/sapiens2_1b_pose.safetensors", b"sapiens-weights")
+        loc_files = [
+            put_file("nv-community/LocateAnything-3B", "locRev", "r/config.json", "model/config.json", b"{}"),
+            put_file("nv-community/LocateAnything-3B", "locRev", "r/weights.bin", "model/weights.bin", b"locate-weights-data"),
+        ]
+        bundles_manifest = {
+            "schema": 1,
+            "bundles": {
+                "sapiens2-pose-1b": {
+                    "id": "sapiens2-pose-1b",
+                    "provider": "sapiens2",
+                    "title": "Sapiens2 Pose 1B",
+                    "repo_id": "facebook/sapiens2-pose-1b",
+                    "revision": "sapRev",
+                    "license": "test-license",
+                    "files": [sap_file],
+                },
+                "locateanything3b": {
+                    "id": "locateanything3b",
+                    "provider": "locateanything",
+                    "title": "LocateAnything3B",
+                    "repo_id": "nv-community/LocateAnything-3B",
+                    "revision": "locRev",
+                    "license": "test-license-locate",
+                    "files": loc_files,
+                },
+            },
+        }
+        self._dump_text(
+            os.path.join(root, "serve", "Maxjin", "labelpaw-runtime-base", "master", "bundles_manifest.json"),
+            json.dumps(bundles_manifest),
+        )
+        return os.path.join(root, "serve"), bundles_manifest
+
+    @staticmethod
+    def _dump_text(path: str, text: str) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_runtime_install_bundles_rollback_and_clean_uninstall(self):
+        from labelpaw.mcrec.providers.model_config import ModelSettings
+        from labelpaw.mcrec.runtime_manager import RuntimeManager, RuntimeManagerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_root, _ = self._build_fixture(tmp)
+            server, port = self._start_server(serve_root)
+            data_dir = os.path.join(tmp, "data")
+            events = []
+            fail_bundle = {"id": None}
+
+            def venv_factory(base_python, bundle_root, bundle_id):
+                assert os.path.isfile(base_python)
+                vp = os.path.join(bundle_root, "venv", "Scripts", "python.exe")
+                os.makedirs(os.path.dirname(vp), exist_ok=True)
+                with open(vp, "w", encoding="utf-8") as f:
+                    f.write("fake-venv-python")
+                return vp
+
+            def selftest(bundle_id, bundle_root, venv_python):
+                events.append(("selftest", bundle_id))
+                if fail_bundle["id"] == bundle_id:
+                    raise RuntimeManagerError("simulated self-test failure")
+                assert os.path.isfile(venv_python)
+
+            manager = RuntimeManager(
+                data_dir=data_dir,
+                repo_id="Maxjin/labelpaw-runtime-base",
+                revision="master",
+                url_template=f"http://127.0.0.1:{port}/{{repo_id}}/{{revision}}/{{path}}",
+                venv_factory=venv_factory,
+                selftest_runner=selftest,
+            )
+            try:
+                progress = []
+                python_exe = manager.ensure_base_runtime(lambda d, t, m: progress.append((d, t, m)))
+                self.assertTrue(manager.base_installed())
+                self.assertTrue(os.path.isfile(python_exe))
+                self.assertFalse(os.path.exists(os.path.join(data_dir, "cache", "downloads", "rt.zip")))
+                self.assertTrue(progress)
+                self.assertEqual(manager.ensure_base_runtime(), python_exe)  # idempotent
+
+                info = manager.install_bundle("sapiens2-pose-1b", lambda d, t, m: None)
+                self.assertTrue(manager.bundle_installed("sapiens2-pose-1b"))
+                self.assertEqual(info["title"], "Sapiens2 Pose 1B")
+                self.assertTrue(os.path.isfile(manager.bundle_file("sapiens2-pose-1b", "weights/sapiens2_1b_pose.safetensors")))
+                self.assertIn(("selftest", "sapiens2-pose-1b"), events)
+
+                settings = ModelSettings()
+                self.assertTrue(manager.apply_installed_to_settings(settings))
+                self.assertEqual(settings.sapiens2_checkpoint, manager.bundle_file("sapiens2-pose-1b", "weights/sapiens2_1b_pose.safetensors"))
+                self.assertEqual(settings.sapiens2_python, manager.bundle_python("sapiens2-pose-1b"))
+                self.assertEqual(settings.yolo_python, manager.base_python)
+
+                # Failing install leaves no staging/bundle residue and does not affect sapiens.
+                fail_bundle["id"] = "locateanything3b"
+                with self.assertRaises(RuntimeManagerError):
+                    manager.install_bundle("locateanything3b")
+                self.assertFalse(manager.bundle_installed("locateanything3b"))
+                self.assertFalse(os.path.isdir(manager.bundle_dir("locateanything3b")))
+                self.assertTrue(manager.bundle_installed("sapiens2-pose-1b"))
+                self.assertTrue(manager.base_installed())
+                self.assertEqual([n for n in os.listdir(manager.bundles_root) if n.startswith(".staging-")], [])
+
+                fail_bundle["id"] = None
+                manager.install_bundle("locateanything3b")
+                self.assertTrue(manager.bundle_installed("locateanything3b"))
+                self.assertTrue(os.path.isfile(manager.bundle_file("locateanything3b", "model/config.json")))
+                settings = ModelSettings()
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.locateanything_model_dir, manager.bundle_file("locateanything3b", "model"))
+                self.assertEqual(settings.locateanything_python, manager.bundle_python("locateanything3b"))
+
+                # Uninstall one bundle clears only its setting paths and leaves the other bundle/base.
+                self.assertTrue(manager.uninstall_bundle("sapiens2-pose-1b"))
+                self.assertFalse(manager.uninstall_bundle("sapiens2-pose-1b"))
+                self.assertTrue(manager.bundle_installed("locateanything3b"))
+                self.assertTrue(manager.base_installed())
+                self.assertTrue(manager.apply_installed_to_settings(settings))
+                self.assertEqual(settings.sapiens2_checkpoint, "")
+                self.assertEqual(settings.sapiens2_python, "")
+                self.assertEqual(settings.locateanything_model_dir, manager.bundle_file("locateanything3b", "model"))
+
+                with self.assertRaises(RuntimeManagerError):
+                    manager.uninstall_base_runtime()
+                manager.uninstall_bundle("locateanything3b")
+                manager.uninstall_base_runtime()
+                self.assertFalse(manager.base_installed())
+                self.assertFalse(os.path.exists(manager.bundle_dir("locateanything3b")))
+                manager.apply_installed_to_settings(settings)
+                self.assertEqual(settings.locateanything_model_dir, "")
+                self.assertEqual(settings.yolo_python, "")
+                for root in (manager.runtime_root, manager.bundle_dir("locateanything3b")):
+                    self.assertFalse(os.path.exists(root))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_bundle_checksum_mismatch_rolls_back(self):
+        from labelpaw.mcrec.runtime_manager import RuntimeManager, RuntimeManagerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_root, manifest = self._build_fixture(tmp)
+            bad_path = os.path.join(serve_root, "Maxjin", "labelpaw-runtime-base", "master", "bundles_manifest.json")
+            manifest["bundles"]["sapiens2-pose-1b"]["files"][0]["sha256"] = "0" * 64
+            self._dump_text(bad_path, json.dumps(manifest))
+            server, port = self._start_server(serve_root)
+            try:
+                manager = RuntimeManager(
+                    data_dir=os.path.join(tmp, "data"),
+                    repo_id="Maxjin/labelpaw-runtime-base",
+                    revision="master",
+                    url_template=f"http://127.0.0.1:{port}/{{repo_id}}/{{revision}}/{{path}}",
+                    venv_factory=lambda b, r, i: os.path.join(r, "venv", "Scripts", "python.exe"),
+                    selftest_runner=lambda *a: None,
+                )
+                manager.ensure_base_runtime()
+                with self.assertRaises(RuntimeManagerError):
+                    manager.install_bundle("sapiens2-pose-1b")
+                self.assertFalse(manager.bundle_installed("sapiens2-pose-1b"))
+                self.assertEqual([n for n in os.listdir(manager.bundles_root) if n.startswith(".")], [])
+                self.assertFalse(os.path.exists(os.path.join(manager.bundle_dir("sapiens2-pose-1b"), "weights", "sapiens2_1b_pose.safetensors")))
+                self.assertTrue(manager.base_installed())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class DataNavigationTests(unittest.TestCase):
+    def _make_empty_prefix_fixture(self, tmp: str) -> str:
+        session_dir = make_recording(tmp, write_images=True)
+        # Frame 0 has no detections.
+        for folder, key, group_key in (("skeleton", "poses_2d", "poses_2d"), ("object", "objects_2d", "objects_2d")):
+            path = os.path.join(session_dir, folder, "frame_000000.json")
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for group in data[group_key]:
+                group["detections"] = []
+            _dump(path, data)
+        # Frame 1 keeps data only in cam 1.
+        sk_path = os.path.join(session_dir, "skeleton", "frame_000001.json")
+        with open(sk_path, encoding="utf-8") as f:
+            sk = json.load(f)
+        for group in sk["poses_2d"]:
+            if group["cam_id"] == 0:
+                group["detections"] = []
+        _dump(sk_path, sk)
+        return session_dir
+
+    def test_first_next_prev_data_frame_any_camera(self):
+        from labelpaw.mcrec.navigation import (
+            camera_has_data,
+            find_first_data_frame,
+            find_next_data_frame,
+            find_prev_data_frame,
+            first_camera_with_data,
+            frame_has_data,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = self._make_empty_prefix_fixture(tmp)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.labelpaw.json"))
+            self.assertFalse(frame_has_data(session, project, 0))
+            self.assertTrue(frame_has_data(session, project, 1))
+            self.assertEqual(find_first_data_frame(session, project), 1)
+            self.assertEqual(first_camera_with_data(session, project, 1), 1)
+            self.assertFalse(camera_has_data(session, project, 1, 0))
+            self.assertTrue(camera_has_data(session, project, 1, 1))
+            self.assertEqual(find_next_data_frame(session, project, 0), 1)
+            self.assertEqual(find_prev_data_frame(session, project, 1), None)
+            self.assertEqual(find_next_data_frame(session, project, 1), None)
+
+            # Non-rejected extras make a frame "has data"; rejected ones do not.
+            extra_id = project.add_extra(KIND_OBJECT, 2, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="box", source="manual")
+            self.assertTrue(frame_has_data(session, project, 2))
+            self.assertEqual(find_next_data_frame(session, project, 1), 2)
+            self.assertEqual(find_prev_data_frame(session, project, 2), 1)
+            self.assertEqual(first_camera_with_data(session, project, 2), 0)
+            project.apply_status(extra_id, STATUS_REJECTED)
+            self.assertFalse(frame_has_data(session, project, 2))
+            self.assertIsNone(find_next_data_frame(session, project, 1))
+
+    def test_window_auto_jumps_to_first_data_and_next_data(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        from labelpaw.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = self._make_empty_prefix_fixture(tmp)
+            project_path = os.path.join(tmp, "overlay.labelpaw.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            app.processEvents()
+            try:
+                # New project auto-jumps to frame 1 and switches to cam 1 (only camera with data there).
+                self.assertEqual(window.frame_index, 1)
+                self.assertEqual(window.cam_id, 1)
+                self.assertIn("有数据", window.lblDataState.text())
+                self.assertTrue(window.btnFirstData.isEnabled())
+                self.assertTrue(window.btnNextData.isEnabled())
+                self.assertTrue(window.btnRuntime.isEnabled())
+
+                window.project.add_extra(KIND_OBJECT, 2, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="box", source="manual")
+                window._goto_next_data()
+                self.assertEqual(window.frame_index, 2)
+                self.assertEqual(window.cam_id, 0)  # auto-switch to the camera that has data on frame 2
+                self.assertTrue(window.btnPrevData.isEnabled())
+                window._goto_prev_data()
+                self.assertEqual((window.frame_index, window.cam_id), (1, 1))
+                window._goto_frame(0)
+                self.assertIn("无预标注数据", window.lblDataState.text())
+                window._goto_first_data()
+                self.assertEqual((window.frame_index, window.cam_id), (1, 1))
+                window._goto_next_data()
+                self.assertEqual(window.frame_index, 2)
+            finally:
+                window.close()
+                window.deleteLater()
+                app.processEvents()
+
+
 class ModelSettingsAndParsingTests(unittest.TestCase):
     def test_model_settings_roundtrip_and_partial_merge(self):
         with tempfile.TemporaryDirectory() as tmp:

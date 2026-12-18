@@ -22,7 +22,9 @@
 - 画布“原始对比”开关（`chkRawGhost` / `canvas.set_show_raw_ghost`）：仅当骨架 `keypoints_overridden` 时，用灰色虚线在后层绘制 `raw_keypoints`。
 - TrainingPlatform 训练创建对话框另有“最近 MCRec 导出”按钮，按当前任务（detect/pose）从导出注册表选择 YAML；`model_dialog.py` 的“最近训练”按钮扫描 `<app_root>/runs` 最近的 `best.pt`/`last.pt` 填入 YOLO 权重路径。
 - `labelpaw/mcrec/export_registry.py`：导出成功时写 `runs/mcrec_exports.json`，供 TrainingPlatform 数据集导入对话框“最近 MCRec 导出”读取。
-- `models/`：本地大模型目录（不纳入 Git），当前含 `LocateAnything3B/`、`sapiens2-pose-0.8b/`、`sapiens2-pose-0.4b/`；见 `models/README.md`。
+- `labelpaw/mcrec/runtime_manager.py`、`runtime_dialog.py`：基础运行时 + 模型 bundle 管理器。基础运行时从 ModelScope `Maxjin/labelpaw-runtime-base`（revision 固定为 `f1bdce9919caf3bd9173b3e52f27562bf0548b8b`，含 `runtime_manifest.json`、`bundles_manifest.json`、约 3.59 GiB 运行时 zip）下载到 `<app_root>/data/runtime-base/py312-torch271-cu128/`；模型权重来自官方 `facebook/sapiens2-pose-1b`（仅 1B，固定 revision）和 `nv-community/LocateAnything-3B`（固定 revision），下载到 `<app_root>/data/bundles/<id>/`（私有 `venv`、`cache`、`manifest.json`）。安装事务：staging 下载校验 sha256 → 建 venv → worker 自检 → 原子替换；失败清理 staging；卸载只删 bundle 目录。基础运行时只在无 bundle 依赖时可卸载。
+- `labelpaw/mcrec/navigation.py`：任一相机有数据帧判定（原始骨架/物体检测或未弃用 extras）与首帧/上/下一有数据帧跳转；新项目自动打开首个有数据帧并切到有数据的相机。
+- `models/`：旧的本地模型备份目录（不纳入 Git），当前只保留 `LocateAnything3B/` 手动备用；Sapiens2 0.4B/0.8B 已移除。新流程使用 `<app_root>/data/`：`runtime-base/py312-torch271-cu128/` 与 `bundles/<id>/{weights|model,venv,cache,manifest.json}`；见 `models/README.md`、`packaging/README.md`。
 - `labelpaw/config/skeletons/`：内置骨架定义（当前 `coco17.json`）；用户自定义骨架放运行目录 `runs/skeletons/*.json`，格式见 `coco17.json` 与 `skeletons.py`。
 - `labelpaw/config/config/person.json` 是旧标注器的关键点模板，不要与新 Schema 混用。
 - MCRec 项目 overlay 默认保存在应用根目录 `runs/mcrec_projects/<session>_<pathhash>.labelpaw.json`；模型路径配置保存在 `runs/mcrec_models.json`。
@@ -42,6 +44,8 @@
 - 检测导出按**类别显示名**（`item.class_name`，缺省 `class_<raw_label>`）排序并分配连续 YOLO class id；YAML 中不安全的名称用 JSON 双引号包裹。类别显示名可由“改类别”写入 `label_name` 覆盖（原始对象存 `items`，extra 存 `extras`）。
 - 全局人物 ID：仅从 `skeletons_3d.camera_links[cam_id]` 映射为只读 `ReviewItem.global_person_id` 显示，不写回源数据、不臆造 3D 额外关节名称。
 - Overlay 有 `revision` / 条目 `rev`；Sapiens2 请求快照携带 `rev`，结果返回时若目标状态非 pending、extras 已删除或 `rev` 变化则跳过，防止覆盖加载期间的人工修改。
+- 运行时数据目录 `<app_root>/data/` 不纳入 Git；模型 bundle 的 venv python 位于 `<bundle>/venv/Scripts/python.exe`。`process_client` 对 bundle venv 自动隔离 `TORCH_HOME/HF_HOME/HUGGINGFACE_HUB_CACHE/XDG_CACHE_HOME/YOLO_CONFIG_DIR/MODELSCOPE_CACHE/MPLCONFIGDIR` 到 `<bundle>/cache/*` 并移除 `PYTHONPATH/PYTHONHOME`。
+- Sapiens2 1B/5B 在 `sapiens2_worker.py` 中强制 `max_batch=1`（16 GB 显存）；0.4B/0.8B 权重不再随项目默认提供。运行时上传仓库只放基础运行时，不上传模型权重。
 
 ## Forbidden
 

@@ -1,0 +1,247 @@
+{
+  "schema": 1,
+  "bundles": {
+    "sapiens2-pose-1b": {
+      "id": "sapiens2-pose-1b",
+      "provider": "sapiens2",
+      "title": "Sapiens2 Pose 1B",
+      "description": "Sapiens2 1B 308 点姿态模型，界面取前 17 个 COCO 关键点",
+      "repo_id": "facebook/sapiens2-pose-1b",
+      "revision": "0f1e776cee5a4b2831e1182cca84b60e4eca0262",
+      "license": "Sapiens2 License (Meta)",
+      "download_bytes": 6079220677,
+      "files": [
+        {
+          "remote": "README.md",
+          "local": "docs/README.md",
+          "size": 3761,
+          "sha256": "9167387c7aa83bb300d619e488e083a0760dcd31488c107ad8316644874c49ed",
+          "source_revision": "0f1e776cee5a4b2831e1182cca84b60e4eca0262"
+        },
+        {
+          "remote": "config.json",
+          "local": "docs/config.json",
+          "size": 21688,
+          "sha256": "7c7cbfe722c167c3d6b3dc9e269667103d7ef57ccc19dd821b11d5d554599bb9",
+          "source_revision": "0f1e776cee5a4b2831e1182cca84b60e4eca0262"
+        },
+        {
+          "remote": "preprocessor_config.json",
+          "local": "docs/preprocessor_config.json",
+          "size": 476,
+          "sha256": "c63123e8d940368bb27f2011cfb45e23f5add5d0a73c10b717f114b2ec1dc858",
+          "source_revision": "0f1e776cee5a4b2831e1182cca84b60e4eca0262"
+        },
+        {
+          "remote": "sapiens2_1b_pose.safetensors",
+          "local": "weights/sapiens2_1b_pose.safetensors",
+          "size": 6079194752,
+          "sha256": "2dab7014a17e99e460c18817325a71dd7a81ce48d87027f01c2ee7d7b3af969f",
+          "source_revision": "0f1e776cee5a4b2831e1182cca84b60e4eca0262"
+        }
+      ],
+      "settings_mapping": {
+        "sapiens2_checkpoint": "weights/sapiens2_1b_pose.safetensors",
+        "sapiens2_python": "<venv>/Scripts/python.exe"
+      }
+    },
+    "locateanything3b": {
+      "id": "locateanything3b",
+      "provider": "locateanything",
+      "title": "LocateAnything3B",
+      "description": "LocateAnything-3B 完整 BF16 开放词表定位模型（Transformers 远程代码）",
+      "repo_id": "nv-community/LocateAnything-3B",
+      "revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a",
+      "license": "NVIDIA License (non-commercial research use); model includes third-party licenses",
+      "download_bytes": 7667017753,
+      "files": [
+        {
+          "remote": "LICENSE",
+          "local": "model/LICENSE",
+          "size": 4123,
+          "sha256": "b4476ee5b676f02083d709e4ba3beb0b6314577bafbcb293d9e247b4eaa758e7",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "README.md",
+          "local": "model/README.md",
+          "size": 27162,
+          "sha256": "761d6cd50b579b7a178a6976222484769b049f91dd937cdde39e5ef9d7d3abb7",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "added_tokens.json",
+          "local": "model/added_tokens.json",
+          "size": 19834,
+          "sha256": "1a87d2bec4c707c3946235046555d91f9df6986b8dd4a3ac53e6d0b24c36d176",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "chat_template.json",
+          "local": "model/chat_template.json",
+          "size": 1027,
+          "sha256": "a0cb84f5108587c8a2e944ad7d4b123bb413c34baeef30e3d6d7a3bb486a835d",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "config.json",
+          "local": "model/config.json",
+          "size": 2351,
+          "sha256": "59e6b5104f9d948db6a38f778e29f86d5c01e373f46d02008fc3070377917007",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "configuration.json",
+          "local": "model/configuration.json",
+          "size": 76,
+          "sha256": "7f5e4dab8f262b1731914cb110764c86dbfc0459a136de7cc3ae4ae375edc828",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "configuration_locateanything.py",
+          "local": "model/configuration_locateanything.py",
+          "size": 5558,
+          "sha256": "d2738cc180add2b77e88b8cf2bc87ff012f23bd417a99150a033f61b0a8eb857",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "configuration_qwen2.py",
+          "local": "model/configuration_qwen2.py",
+          "size": 7025,
+          "sha256": "1fda5efb735cae465debd414afc673389fe731afd95c934a469faa23d3d7fdf1",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "generate_utils.py",
+          "local": "model/generate_utils.py",
+          "size": 18733,
+          "sha256": "863187051772549928bf103b58f6176263c9b786fb19ef83fd7b2e76169fa65e",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "generation_config.json",
+          "local": "model/generation_config.json",
+          "size": 121,
+          "sha256": "f15f5de33244a61325923e99bad2c061029acb8d6dd5c57f8458b3949ddd8f97",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "image_processing_locateanything.py",
+          "local": "model/image_processing_locateanything.py",
+          "size": 4908,
+          "sha256": "5109868add766c7e244487ecfff6a6f5a4aa1497b38b385a33a969f12e23b4ec",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "mask_magi_utils.py",
+          "local": "model/mask_magi_utils.py",
+          "size": 3840,
+          "sha256": "646b565e38b30d58cafe30aeecf0283aee83d198ce8e57936c3488c1dc7b9276",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "mask_sdpa_utils.py",
+          "local": "model/mask_sdpa_utils.py",
+          "size": 9165,
+          "sha256": "7e9d600eb25283963cc1696da060813066b9795da467cf9fb0ca68bfc8de1e1d",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "merges.txt",
+          "local": "model/merges.txt",
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "model-00001-of-00002.safetensors",
+          "local": "model/model-00001-of-00002.safetensors",
+          "size": 4959632160,
+          "sha256": "923cfc10fed19808067da6df85a9a4220ddc1f9eb91ceee94c0fecd05d0f2d58",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "model-00002-of-00002.safetensors",
+          "local": "model/model-00002-of-00002.safetensors",
+          "size": 2701795216,
+          "sha256": "3459ba101f40594f3f62d3312014f1f8378b4ba3da3b1d562480045938fc7d47",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "model.safetensors.index.json",
+          "local": "model/model.safetensors.index.json",
+          "size": 70657,
+          "sha256": "2ecc63fee5f958ffc8142fa29ff7b704a58e80349e9c9ca155a9710d97700271",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "modeling_locateanything.py",
+          "local": "model/modeling_locateanything.py",
+          "size": 22174,
+          "sha256": "ffe736fb8ded5d597201704ccd85134d18a8e4dea43d309228644737234b7244",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "modeling_qwen2.py",
+          "local": "model/modeling_qwen2.py",
+          "size": 78477,
+          "sha256": "aadb676c0a587a16b7071977c159df16299fad22d88ee8ed9754881ab7f59575",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "modeling_vit.py",
+          "local": "model/modeling_vit.py",
+          "size": 21282,
+          "sha256": "96479eb121c840f009a32830c78740154171290419108caefcf8778580700373",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "preprocessor_config.json",
+          "local": "model/preprocessor_config.json",
+          "size": 480,
+          "sha256": "34f0dc33b40ee26d280d7ed93614c90b1d41a68d6ccfe5a8341e274e6169f94e",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "processing_locateanything.py",
+          "local": "model/processing_locateanything.py",
+          "size": 28446,
+          "sha256": "682145ed054b1e912e66273b476e51a25b2d666d4a37b26385af9300b66d40d8",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "processor_config.json",
+          "local": "model/processor_config.json",
+          "size": 493,
+          "sha256": "1274db3b9504d37e57ea41ba7de547194d381265c5946f6db8560f851a940992",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "special_tokens_map.json",
+          "local": "model/special_tokens_map.json",
+          "size": 13872,
+          "sha256": "bfadce2f545458bf9d39fc9153cd2ac1077371ed5ab553fa4988061fefe67ac7",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "tokenizer_config.json",
+          "local": "model/tokenizer_config.json",
+          "size": 195313,
+          "sha256": "930b057de30312f861a22780017b09eccd87e893d966bd004bf4d70eec0e2652",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        },
+        {
+          "remote": "vocab.json",
+          "local": "model/vocab.json",
+          "size": 3383407,
+          "sha256": "87a257b04b17642a0688c98cd1df89c398bda4fee532d6f88b38a659ecb4ac8d",
+          "source_revision": "db12a1fed5d300eb362579f09be8308e75d1bc2a"
+        }
+      ],
+      "settings_mapping": {
+        "locateanything_model_dir": "model",
+        "locateanything_python": "<venv>/Scripts/python.exe"
+      }
+    }
+  }
+}

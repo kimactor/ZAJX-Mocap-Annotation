@@ -47,6 +47,15 @@ from .dtw_dialog import DtwDialog
 from .export_registry import record_export
 from .export_yolo import ExportResult, export_yolo_dataset
 from .model_dialog import ModelSettingsDialog
+from .navigation import (
+    camera_has_data,
+    extras_for_frame,
+    find_first_data_frame,
+    find_next_data_frame,
+    find_prev_data_frame,
+    first_camera_with_data,
+    frame_has_raw_data,
+)
 from .prelabel import (
     apply_locateanything_result,
     apply_sapiens2_result,
@@ -57,6 +66,8 @@ from .prelabel import (
 )
 from .providers.model_config import load_model_settings, save_model_settings
 from .providers.process_client import ModelService
+from .runtime_dialog import RuntimeManagerDialog
+from .runtime_manager import RuntimeManager, default_data_dir
 from .project import (
     KIND_OBJECT,
     KIND_SKELETON,
@@ -192,6 +203,7 @@ class McrecReviewWindow(QMainWindow):
         self._batch_dialog: Optional[QProgressDialog] = None
         self.model_settings = load_model_settings()
         self.model_service = ModelService(lambda: self.model_settings, parent=self)
+        self.runtime_manager = RuntimeManager(default_data_dir())
 
         self.setWindowTitle("MCRec 多视角校对")
         self.resize(1440, 900)
@@ -222,6 +234,8 @@ class McrecReviewWindow(QMainWindow):
         self.lblSession = QLabel("未打开会话")
         self.lblSession.setObjectName("mcrecTitle")
         self.lblSession.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.btnRuntime = QPushButton("模型下载")
+        self.btnRuntime.setToolTip("从 ModelScope 下载/安装基础运行时和模型 bundle（Sapiens2 1B、LocateAnything3B），自检通过后自动填入模型设置")
         self.btnModelSettings = QPushButton("模型设置")
         self.btnModelSettings.setToolTip("配置 Sapiens2 / LocateAnything3B 的模型路径和外部 Python 环境")
         self.btnExportDetect = QPushButton("导出 YOLO 检测")
@@ -237,6 +251,7 @@ class McrecReviewWindow(QMainWindow):
         self.lblSave.setToolTip("人工校对结果保存在独立项目文件中，不写回录制目录")
         row1.addWidget(self.btnOpen)
         row1.addWidget(self.lblSession, 1)
+        row1.addWidget(self.btnRuntime)
         row1.addWidget(self.btnModelSettings)
         row1.addWidget(self.btnExportDetect)
         row1.addWidget(self.btnExportPose)
@@ -289,6 +304,31 @@ class McrecReviewWindow(QMainWindow):
         row2.addWidget(self.chkRejected)
         row2.addWidget(self.chkRawGhost)
         outer.addLayout(row2)
+
+        # Row 2b: jump between frames that have data in any camera
+        data_row = QHBoxLayout()
+        data_row.setSpacing(6)
+        lbl_data = QLabel("有数据帧跳转:")
+        lbl_data.setStyleSheet("color: #cbd5e1;")
+        lbl_data.setToolTip("任一相机该帧有原始 MCIS 骨架/物体检测，或 overlay 中有未弃用的人工/AI 新增建议，即算“有数据”")
+        self.btnFirstData = QPushButton("⏮ 首个有数据")
+        self.btnFirstData.setToolTip("跳到任一相机有数据的第一帧（Home）；若当前相机无数据自动切换到有数据的相机")
+        self.btnPrevData = QPushButton("◀ 上一有数据")
+        self.btnPrevData.setToolTip("向前跳到最近的有数据帧")
+        self.btnNextData = QPushButton("下一有数据 ▶")
+        self.btnNextData.setToolTip("向后跳到最近的有数据帧（Shift+Right）")
+        self.lblDataState = QLabel("当前帧：-")
+        self.lblDataState.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.btnFirstData.setEnabled(False)
+        self.btnPrevData.setEnabled(False)
+        self.btnNextData.setEnabled(False)
+        data_row.addWidget(lbl_data)
+        data_row.addWidget(self.btnFirstData)
+        data_row.addWidget(self.btnPrevData)
+        data_row.addWidget(self.btnNextData)
+        data_row.addWidget(self.lblDataState)
+        data_row.addStretch(1)
+        outer.addLayout(data_row)
 
         # Row 3: AI pre-annotation
         ai_row = QHBoxLayout()
@@ -448,6 +488,10 @@ class McrecReviewWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.btnOpen.clicked.connect(self._choose_session)
+        self.btnRuntime.clicked.connect(self._open_runtime_manager)
+        self.btnFirstData.clicked.connect(self._goto_first_data)
+        self.btnPrevData.clicked.connect(self._goto_prev_data)
+        self.btnNextData.clicked.connect(self._goto_next_data)
         self.btnModelSettings.clicked.connect(self._open_model_settings)
         self.btnExportDetect.clicked.connect(lambda: self._export_yolo("detect"))
         self.btnExportPose.clicked.connect(lambda: self._export_yolo("pose"))
@@ -493,6 +537,8 @@ class McrecReviewWindow(QMainWindow):
         bind("U", lambda: self._set_selected_status(STATUS_PENDING, advance=False))
         bind("Escape", self._cancel_placement)
         bind("Ctrl+S", lambda: self._save_project(manual=True))
+        bind("Home", self._goto_first_data)
+        bind("Shift+Right", self._goto_next_data)
 
     # ---------- session/project lifecycle ----------
     def _choose_session(self) -> None:
@@ -544,7 +590,18 @@ class McrecReviewWindow(QMainWindow):
         cam = ui_state.get("cam_id")
         self.cam_id = int(cam) if isinstance(cam, int) and cam in session.cameras else session.cameras[0]
         frame = ui_state.get("frame_index")
-        self.frame_index = int(frame) if isinstance(frame, int) and 0 <= frame < session.total_frames else 0
+        frame_valid = isinstance(frame, int) and 0 <= frame < session.total_frames
+        self.frame_index = int(frame) if frame_valid else 0
+        if not frame_valid:
+            # New project / no saved position: open at the first frame with data in any camera.
+            first_data = find_first_data_frame(session, project, 0)
+            if first_data is not None:
+                self.frame_index = first_data
+                ordered_cams = [self.cam_id] + [c for c in session.cameras if c != self.cam_id]
+                chosen_cam = first_camera_with_data(session, project, first_data, ordered_cams)
+                if chosen_cam is not None:
+                    self.cam_id = chosen_cam
+                project.set_ui_state(frame_index=self.frame_index, cam_id=self.cam_id)
         self.selected_id = None
         self._last_saved_text = "已加载项目" if os.path.isfile(overlay_path) else "新建项目，尚未保存"
 
@@ -683,6 +740,52 @@ class McrecReviewWindow(QMainWindow):
             self.project.set_ui_state(frame_index=target)
         self._reload_view(keep_selection=False)
 
+    def _jump_to_data_frame(self, target: Optional[int], prefix: str = "") -> bool:
+        if self.session is None or self.project is None:
+            return False
+        if target is None:
+            self.lblStatus.setText(f"{prefix}没有找到有数据的帧")
+            return False
+        self._cancel_placement()
+        self.frame_index = int(target)
+        if self.cam_id is None or not camera_has_data(self.session, self.project, self.frame_index, self.cam_id):
+            ordered = ([self.cam_id] if self.cam_id is not None else []) + [c for c in self.session.cameras if c != self.cam_id]
+            chosen = first_camera_with_data(self.session, self.project, self.frame_index, ordered)
+            if chosen is not None:
+                self.cam_id = chosen
+        self.selected_id = None
+        self.project.set_ui_state(frame_index=self.frame_index, cam_id=self.cam_id)
+        self._reload_view(keep_selection=False)
+        self.lblStatus.setText(f"{prefix}有数据帧 {self.frame_index} · cam {self.cam_id}")
+        return True
+
+    def _goto_first_data(self) -> None:
+        if self.session is None or self.project is None:
+            return
+        target = find_first_data_frame(self.session, self.project, 0)
+        if target is None:
+            self.lblStatus.setText("会话中没有任何预标注数据")
+            return
+        self._jump_to_data_frame(target, "已跳到首个")
+
+    def _goto_next_data(self) -> None:
+        if self.session is None or self.project is None:
+            return
+        target = find_next_data_frame(self.session, self.project, self.frame_index, wrap=False)
+        if target is None:
+            self.lblStatus.setText("当前帧之后没有更多有数据帧")
+            return
+        self._jump_to_data_frame(target, "已跳到下一")
+
+    def _goto_prev_data(self) -> None:
+        if self.session is None or self.project is None:
+            return
+        target = find_prev_data_frame(self.session, self.project, self.frame_index, wrap=False)
+        if target is None:
+            self.lblStatus.setText("当前帧之前没有更多有数据帧")
+            return
+        self._jump_to_data_frame(target, "已跳到上一")
+
     def _on_spin_changed(self, value: int) -> None:
         if self._syncing:
             return
@@ -746,6 +849,24 @@ class McrecReviewWindow(QMainWindow):
         self._refresh_list()
         self._update_detail()
         self._update_frame_info(frame)
+        self._update_data_nav(frame)
+
+    def _update_data_nav(self, frame=None) -> None:
+        if self.session is None or self.project is None:
+            self.lblDataState.setText("当前帧：-")
+            return
+        try:
+            if frame is None:
+                frame = self.session.load_frame(self.frame_index)
+            has_data = frame_has_raw_data(frame) or bool(extras_for_frame(self.project, self.frame_index))
+        except Exception:
+            has_data = False
+        if has_data:
+            self.lblDataState.setText("当前帧：有数据")
+            self.lblDataState.setStyleSheet("color: #4ade80; font-size: 11px;")
+        else:
+            self.lblDataState.setText("当前帧：无预标注数据")
+            self.lblDataState.setStyleSheet("color: #94a3b8; font-size: 11px;")
 
     def _visible_in_ui(self, item: ReviewItem) -> bool:
         if item.kind == KIND_SKELETON and not self.chkSkeleton.isChecked():
@@ -1161,9 +1282,13 @@ class McrecReviewWindow(QMainWindow):
         self.btnYolo.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
         self.btnAddBox.setEnabled(can_ai)
+        self.btnFirstData.setEnabled(can_ai)
+        self.btnPrevData.setEnabled(can_ai)
+        self.btnNextData.setEnabled(can_ai)
         item = self._item_by_id(self.selected_id)
         self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
         self.editQuery.setEnabled(can_ai)
+        self.btnRuntime.setEnabled(not self._ai_busy and not export_running)
         self.btnModelSettings.setEnabled(not self._ai_busy and not export_running)
 
     def _set_ai_busy(self, busy: bool) -> None:
@@ -1326,6 +1451,33 @@ class McrecReviewWindow(QMainWindow):
     # ---------- AI pre-annotation ----------
     def _on_model_status(self, text: str) -> None:
         self.lblStatus.setText(text)
+
+    def _open_runtime_manager(self) -> None:
+        if self._ai_busy or self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
+            return
+        self.runtime_manager.device = (self.model_settings.device or "cuda:0").strip() or "cuda:0"
+        dialog = RuntimeManagerDialog(
+            self.runtime_manager,
+            self.model_settings,
+            self._apply_runtime_settings,
+            parent=self,
+        )
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _apply_runtime_settings(self, settings) -> None:
+        if self.model_service is not None:
+            self.model_service.stop(silent=True)
+        self.model_settings = settings
+        try:
+            save_model_settings(settings)
+        except OSError as exc:
+            QMessageBox.warning(self, "保存模型配置失败", str(exc))
+            return
+        self._refresh_action_buttons()
+        self.lblStatus.setText("运行时/模型配置已更新并保存到 runs/mcrec_models.json")
 
     def _open_model_settings(self) -> None:
         if self._ai_busy:

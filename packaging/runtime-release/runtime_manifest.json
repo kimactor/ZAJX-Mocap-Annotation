@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "runtime_id": "py312-torch271-cu128",
+  "display_name": "LabelPaw 基础运行时 (Windows x64 / Python 3.12 / torch 2.7.1+cu128)",
+  "archive": "labelpaw-runtime-py312-torch271-cu128-win64.zip",
+  "archive_size": 3852692432,
+  "archive_sha256": "80905ee2d6420cd2f32ecf7b345853c1866addb1833790d9a055ed7243c3ec73",
+  "requirements": "requirements-lock.txt",
+  "python": "3.12.16",
+  "torch": "2.7.1+cu128",
+  "torchvision": "0.22.1+cu128",
+  "transformers": "4.57.6",
+  "ultralytics": "8.4.193",
+  "numpy": "1.26.4",
+  "opencv": "4.10.0",
+  "peft": "0.22.0",
+  "sapiens": "2.0.0 (vendored package)",
+  "created_at": "2026-12-18",
+  "source": "local verified sapiens2 conda environment, cleaned portable copy with vendored sapiens package",
+  "used_for": ["sapiens2_worker.py", "locateanything_worker.py", "yolo_worker.py"]
+}

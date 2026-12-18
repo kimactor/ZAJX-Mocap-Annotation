@@ -76,12 +76,15 @@ def _load_runtime(args) -> dict:
     flip_test = bool(model.cfg.val_cfg is not None and model.cfg.val_cfg.get("flip_test", False))
     flip_indices = list(model.pose_metainfo["flip_indices"])
     load_seconds = round(time.time() - started, 2)
+    # 1B/5B in fp32 are close to the 16 GB VRAM limit with multi-person crops.
+    max_batch = 1 if variant in ("1b", "5b") else MAX_BATCH
     return {
         "model": model,
         "device": args.device,
         "variant": variant,
         "flip_test": flip_test,
         "flip_indices": flip_indices,
+        "max_batch": max_batch,
         "info": {
             "variant": variant,
             "checkpoint": os.path.abspath(args.model),
@@ -106,9 +109,10 @@ def _predict(runtime: dict, request: dict) -> dict:
     height, width = image.shape[:2]
     model = runtime["model"]
     results = []
+    batch_size = max(1, int(runtime.get("max_batch", MAX_BATCH)))
 
-    for start in range(0, len(instances), MAX_BATCH):
-        chunk = instances[start:start + MAX_BATCH]
+    for start in range(0, len(instances), batch_size):
+        chunk = instances[start:start + batch_size]
         inputs_list = []
         samples_list = []
         for instance in chunk:

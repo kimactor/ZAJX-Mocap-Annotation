@@ -59,11 +59,7 @@ def find_env_python(env_names: tuple[str, ...] = ("sapiens2",)) -> str:
 
 def default_model_settings() -> ModelSettings:
     models_dir = os.path.join(get_app_root_dir(), "models")
-    sapiens_08 = os.path.join(models_dir, "sapiens2-pose-0.8b", "sapiens2_0.8b_pose.safetensors")
-    sapiens_04 = os.path.join(models_dir, "sapiens2-pose-0.4b", "sapiens2_0.4b_pose.safetensors")
-    checkpoint = sapiens_08
-    if not os.path.isfile(checkpoint) and os.path.isfile(sapiens_04):
-        checkpoint = sapiens_04
+    checkpoint = os.path.join(models_dir, "sapiens2-pose-1b", "sapiens2_1b_pose.safetensors")
     env_python = find_env_python(("sapiens2", "locateanything"))
     yolo_python = find_env_python(("sapiens2", "ultralytics", "yolo")) or env_python
     return ModelSettings(

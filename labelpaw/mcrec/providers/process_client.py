@@ -28,6 +28,42 @@ def worker_script_path(filename: str) -> str:
     return candidates[0]
 
 
+def _bundle_root_from_python(python_path: str) -> Optional[str]:
+    """Return bundle dir when python_path is a managed bundle venv interpreter."""
+    path = os.path.abspath(python_path)
+    parts = path.split(os.sep)
+    if len(parts) >= 6 and parts[-3].lower() == "venv" and parts[-2].lower() == "scripts":
+        root = os.sep.join(parts[:-3])
+        if os.path.isfile(os.path.join(root, "manifest.json")):
+            return root
+    return None
+
+
+def _apply_bundle_cache_env(env: QProcessEnvironment, python_path: str) -> None:
+    bundle_root = _bundle_root_from_python(python_path)
+    if not bundle_root:
+        return
+    cache_root = os.path.join(bundle_root, "cache")
+    for key, sub in (
+        ("TORCH_HOME", "torch"),
+        ("HF_HOME", "huggingface"),
+        ("HUGGINGFACE_HUB_CACHE", os.path.join("huggingface", "hub")),
+        ("XDG_CACHE_HOME", "xdg"),
+        ("YOLO_CONFIG_DIR", "ultralytics"),
+        ("MODELSCOPE_CACHE", "modelscope"),
+        ("MPLCONFIGDIR", "matplotlib"),
+    ):
+        path = os.path.join(cache_root, sub)
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            continue
+        env.insert(key, path)
+    for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+        if env.contains(key):
+            env.remove(key)
+
+
 class ModelService(QObject):
     """Spawns and talks to model worker processes through stdin/stdout JSONL."""
 
@@ -81,6 +117,7 @@ class ModelService(QObject):
             env = QProcessEnvironment.systemEnvironment()
             env.insert("PYTHONIOENCODING", "utf-8")
             env.insert("PYTHONUTF8", "1")
+            _apply_bundle_cache_env(env, python)
             args = [
                 "-u", script, "--model", model, "--task", task,
                 "--device", settings.device.strip() or "cuda:0",
@@ -96,6 +133,7 @@ class ModelService(QObject):
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")
         env.insert("PYTHONUTF8", "1")
+        _apply_bundle_cache_env(env, python)
         args = ["-u", script, "--model", model, "--device", device]
         return python, args, env
 

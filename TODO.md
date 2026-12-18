@@ -1,32 +1,34 @@
 # TODO / 后续路线
 
-> 更新于 2026-12-17（Change #7 之后）。只记录尚未完成或暂缓事项；已完成改动与验证见 `DEVLOG.md`。
+> 更新于 2026-12-18。只记录尚未完成或暂缓事项；已完成改动与验证见 `DEVLOG.md`。
 
 ## 已完成（当前基线）
 
-- MCRec 多视角帧校对、overlay 版本字段、自定义骨架、Sapiens2 / LocateAnything3B / YOLO 检测与姿态预标注（单帧 + 批量 + 帧步长 + 断点续跑 + 实时刷新）。
-- 人工新增物体框、修改类别；检测导出按类别名合并；全局人物 ID 只读显示；原始对比开关（灰色虚线叠加修改前的原始关键点）。
-- YOLO 置信度阈值与导出验证集比例可配置。
-- 导出注册表 `runs/mcrec_exports.json`；TrainingPlatform 数据集导入“最近 MCRec 导出”与训练创建页 YAML“最近 MCRec 导出”均已接入（编译验证，未运行 UI）。
-- 模型设置 YOLO 权重旁“最近训练”可从 `runs` 选择最近 `best.pt`/`last.pt`（编译验证）。
-- **DTW 平台 v1**：动作片段管理、骨架序列 JSON 导出、模板构建、留一评估/混淆矩阵、拒识阈值校准、模型包保存与“加载模型包测试当前片段”推理均在 DTW 对话框内可用。
+- MCRec 多视角帧校对、overlay 版本字段、自定义骨架、Sapiens2-1B / LocateAnything3B / YOLO 检测与姿态预标注（单帧 + 批量 + 帧步长 + 断点续跑 + 实时刷新）。
+- 人工新增物体框、修改类别；检测导出按类别名合并；全局人物 ID 只读显示；原始对比开关。
+- YOLO 置信度阈值与导出验证集比例可配置；TrainingPlatform 最近 MCRec 导出（数据集导入 + 训练 YAML 预填）与“最近训练”权重选择（UI 编译验证）。
+- **DTW 平台 v1**：动作片段管理、骨架序列 JSON 导出、模板构建、留一评估/混淆矩阵、拒识阈值、模型包保存与加载模型包测试当前片段。
+- **基础运行时与模型下载**：`Maxjin/labelpaw-runtime-base@f1bdce99`（基础运行时环境 zip 3.59 GiB + 清单）已上传 ModelScope；模型管理器从 `facebook/sapiens2-pose-1b`、`nv-community/LocateAnything-3B` 下载权重，bundle 独立 venv/缓存/事务安装/自检/卸载；真实下载安装与 1B/Locate 推理已验证（基础 156s，Sapiens2-1B 167.6s + 29s 加载 + 2 人推理 62.2s；Locate 152.3s + 21s 加载 + 7.6s 请求）。只保留 Sapiens2 1B，0.4B/0.8B 已移除。
+- **有数据帧跳转**：任一相机判定，新项目自动跳到第一个有数据帧并切到有数据的相机；新增首个/上一/下一有数据按钮、Home/Shift+Right 快捷键、当前帧有数据状态显示。
+- **单文件 exe**：`dist/LabelPaw-MCRec.exe`（约 59 MB，PyInstaller）包含上述 MCRec 功能，实机启动与自动跳转通过。
 
-## P1 优先（收尾闭环与交付）
+## P1 优先（收尾与交付）
 
-1. **MCRec exe 已构建（`dist/LabelPaw-MCRec.exe`）**
-   - 已用 `packaging/mcrec.spec` 打出单文件 MCRec 工作台 exe 并通过真实会话启动/截图烟雾测试；`models/` 与重型 AI 运行环境仍外置，需在「模型设置」配置路径（详见 `packaging/README.md`）。
-   - 待补：在 exe 内实际配置外部 env 后跑一次 Sapiens2/LocateAnything/YOLO 预标注（当前仅验证了窗口、会话加载与数据文件打包）。
-2. **旧版 LabelPaw 主窗口与 TrainingPlatform 打包（阻塞）**
-   - `label` 环境与 GitHub main 归档的 `monkeyqt` 都是 0.2.5，缺少 TrainingPlatform 需要的 `MkMessageBox`、`MkSkeleton`、chart 组件等，`main.py` 无法导入，旧版主窗口与 TrainingPlatform 改动（最近 MCRec 导出/最近训练按钮）未运行验证；需在真实运行环境安装匹配的 MonkeyQt 版本后验证并考虑把旧版主窗口一起打包。
-   - 若需要单个 exe 同时包含旧版标注器，需解决 torch/PIL/ultralytics 依赖与 MonkeyQt 组件兼容。
+1. **旧版 LabelPaw 主窗口 / TrainingPlatform 运行验证与打包（阻塞）**
+   - `label` 环境与 GitHub main 归档的 `monkeyqt` 都是 0.2.5，缺少 TrainingPlatform 需要的 `MkMessageBox`、`MkSkeleton`、chart 组件等，`main.py` 无法导入，旧版主窗口及 TrainingPlatform 改动（最近 MCRec 导出/最近训练）未运行验证；需要匹配版本的 MonkeyQt 或兼容层。
+   - 若需要单个 exe 同时包含旧版标注器，还需解决旧版对 torch/PIL/ultralytics 的运行依赖。
+2. **在打包后的 exe 中实际点击验证运行时/模型下载**
+   - 核心管理器已用真实 ModelScope 数据验证，但 exe 内通过对话框点击完成下载→自检→自动填入设置→单帧预标注仍建议实机走一遍（UI 使用同一代码路径）。
+3. **YOLO 权重自建/官方仓库清单**
+   - 当前 YOLO 权重通过「模型设置」手动选择/最近训练；如要纳入“一键下载”，需确认 ultralytics 官方 ModelScope 仓库 ID 或使用官方下载 URL（不自建仓库）。
 
 ## P2 第二阶段 / 规模化
 
 - **多会话数据集管理**：多会话合并导出、数据集版本、按会话/人物分组划分（当前单会话导出，验证集比例可配置）。
 - **多相机同屏视图**：相机缩略图条或同步多视图（当前单相机大图 + 相机切换，已可叠加原始关键点对比）。
-- **Sapiens2 308 点扩展与 3D 命名**：利用面部/手部点映射到自定义骨架（当前只取前 17 COCO）；3D 22 关节额外 5 点需要 MCIS 拓扑命名规范后才能标注显示（当前只读保留原始数据；2D 已显示全局人物 ID）。
+- **Sapiens2 308 点扩展与 3D 命名**：利用面部/手部点映射到自定义骨架（当前 tracker 取前 17 COCO）；3D 22 关节额外 5 点需要 MCIS 拓扑命名规范后才能标注显示。
 - **OBB 旋转框导出**：当前数据 `angle_rad=0`，检测按轴对齐框；如后续有旋转框训练需求再实现。
-- **批量吞吐优化**：采样步长已支持；更深的批推理/流水线受 16 GB 显存约束，视实际耗时再做。
+- **批量吞吐优化**：采样步长与断点续跑已支持；Sapiens2-1B 单请求约 30 秒/人、Locate 约 1~2 秒，如实际批量耗时成为痛点再考虑更深的推理加速。
 
 ## P3 暂缓（有实际使用问题再优化）
 
