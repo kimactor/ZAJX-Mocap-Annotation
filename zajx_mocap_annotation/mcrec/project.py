@@ -577,6 +577,9 @@ def items_for_camera(frame: FrameBundle, cam_id: int, project: Optional[OverlayP
         raw_bbox = list(det.aabb)
         bbox = list(entry["bbox"]) if entry and entry.get("bbox") is not None else list(raw_bbox)
         class_name = entry.get("label_name") if entry else None
+        if not isinstance(class_name, str):
+            fallback = det.raw.get("label_name") if isinstance(det.raw, dict) else None
+            class_name = fallback if isinstance(fallback, str) else None
         if isinstance(class_name, str):
             class_name = class_name.strip() or None
         else:

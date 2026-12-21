@@ -1687,6 +1687,29 @@ class ExtraItemsTests(unittest.TestCase):
             self.assertEqual(sk0.global_person_id, 17)
             self.assertEqual(sk1.global_person_id, 17)
 
+    def test_source_object_raw_label_name_is_used_until_overridden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            obj_path = os.path.join(session_dir, "object", "frame_000000.json")
+            with open(obj_path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            obj["objects_2d"][0]["detections"][0]["label_name"] = "lantern"
+            with open(obj_path, "w", encoding="utf-8") as f:
+                json.dump(obj, f)
+
+            session = MCRecSession(session_dir)
+            frame0 = session.load_frame(0)
+            raw_id = "obj:0:0:3:0"
+            bare = next(it for it in items_for_camera(frame0, 0, None) if it.id == raw_id)
+            self.assertEqual(bare.class_name, "lantern")
+            self.assertEqual(bare.title, "object lantern #3")
+
+            project = OverlayProject(os.path.join(tmp, "overlay.zajx_mocap_annotation.json"))
+            project.apply_class_name(raw_id, "box")
+            overridden = next(it for it in items_for_camera(frame0, 0, project) if it.id == raw_id)
+            self.assertEqual(overridden.class_name, "box")
+            self.assertEqual(overridden.title, "object box #3")
+
 
 class YoloExportTests(unittest.TestCase):
     def setUp(self):
