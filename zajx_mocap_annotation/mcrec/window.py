@@ -64,6 +64,7 @@ from .navigation import (
 from .gpu import check_vram_before_load, check_vram_for_providers
 from .locate_dialog import LocateAnythingDialog, parse_query_categories
 from .vlm_dialog import VlmReviewDialog
+from .train_dialog import TrainYoloDialog
 from .prelabel import (
     apply_locateanything_result,
     apply_rtmo_result,
@@ -527,6 +528,13 @@ class McrecReviewWindow(QMainWindow):
             "范围与置信度阈值在弹窗中选择，整批可一次撤销（Ctrl+Z）。"
         )
         self.btnVlmReview.setEnabled(False)
+        self.btnTrainYolo = QPushButton("训练 YOLO…")
+        self.btnTrainYolo.setToolTip(
+            "打开训练弹窗：用外部训练环境（需 torch + ultralytics，如 LocalTrainServer\\env\\pp\\python.exe）微调 YOLO 检测模型。\n"
+            "数据集默认取最近 MCRec 导出；初始权重默认当前 YOLO 检测本地权重（如 detect_v3_field best.pt）；\n"
+            "后台显示日志/epoch 进度并可停止，完成后可一键设为 YOLO 检测本地权重。"
+        )
+        self.btnTrainYolo.setEnabled(False)
         self.btnBatchPrelabel.setEnabled(False)
         self.btnYoloDetect.setEnabled(False)
         self.btnYoloPose.setEnabled(False)
@@ -536,6 +544,7 @@ class McrecReviewWindow(QMainWindow):
         self.editQuery.setEnabled(False)
         ai_row.addWidget(self.btnBatchPrelabel)
         ai_row.addWidget(self.btnVlmReview)
+        ai_row.addWidget(self.btnTrainYolo)
         ai_row.addWidget(self.btnStopModel)
         ai_row.addStretch(1)
         outer.addLayout(ai_row)
@@ -782,6 +791,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnYoloPose.clicked.connect(lambda: self._run_yolo_current("pose"))
         self.btnBatchPrelabel.clicked.connect(self._open_batch_dialog)
         self.btnVlmReview.clicked.connect(self._open_vlm_review)
+        self.btnTrainYolo.clicked.connect(self._open_train_dialog)
         self.editQuery.returnPressed.connect(self._open_locateanything_dialog)
         self.btnPrev.clicked.connect(lambda: self._step_frame(-1))
         self.btnNext.clicked.connect(lambda: self._step_frame(1))
@@ -1904,6 +1914,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnRtmPose.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
         self.btnVlmReview.setEnabled(can_ai)
+        self.btnTrainYolo.setEnabled(can_ai)
         self.btnAddBox.setEnabled(can_ai)
         self.btnFirstData.setEnabled(can_ai)
         self.btnPrevData.setEnabled(can_ai)
@@ -2569,6 +2580,18 @@ class McrecReviewWindow(QMainWindow):
             self.lblStatus.setText("当前有导出任务在运行，请稍候。")
             return
         dialog = VlmReviewDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _open_train_dialog(self) -> None:
+        if self._ai_busy or self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
+            return
+        if self._batch_job is not None and self._batch_job.is_active():
+            self.lblStatus.setText("批量预标注运行中，请完成或取消后再训练。")
+            return
+        dialog = TrainYoloDialog(self)
         try:
             dialog.exec()
         finally:

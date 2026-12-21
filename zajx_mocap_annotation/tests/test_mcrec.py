@@ -4145,5 +4145,217 @@ class VlmDialogTests(unittest.TestCase):
             server.close()
 
 
+class TrainDialogPureTests(unittest.TestCase):
+    def test_validate_train_inputs_and_command(self):
+        from zajx_mocap_annotation.mcrec.train_dialog import build_train_command, validate_train_inputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.path.join(tmp, "data.yaml")
+            with open(data, "w", encoding="utf-8") as f:
+                f.write("names: {0: lantern}\n")
+            base = os.path.join(tmp, "best.pt")
+            with open(base, "wb") as f:
+                f.write(b"pt")
+            py = os.path.join(tmp, "python.exe")
+            with open(py, "wb") as f:
+                f.write(b"py")
+            runs = os.path.join(tmp, "runs")
+            os.makedirs(runs)
+            self.assertIn("训练环境 Python", validate_train_inputs("", data, base, runs, "exp1"))
+            self.assertIn("数据集 YAML", validate_train_inputs(py, os.path.join(tmp, "missing.yaml"), base, runs, "exp1"))
+            self.assertIn("初始权重", validate_train_inputs(py, data, os.path.join(tmp, "missing.pt"), runs, "exp1"))
+            self.assertIn("训练名称", validate_train_inputs(py, data, base, runs, "bad:name"))
+            self.assertIn("训练名称", validate_train_inputs(py, data, base, runs, ""))
+            self.assertIsNone(validate_train_inputs(py, data, base, runs, "exp1"))
+            os.makedirs(os.path.join(runs, "exp1"))
+            with open(os.path.join(runs, "exp1", "marker"), "w", encoding="utf-8") as f:
+                f.write("x")
+            self.assertIn("同名训练", validate_train_inputs(py, data, base, runs, "exp1"))
+            cmd = build_train_command(
+                py,
+                "worker.py",
+                {
+                    "data": data,
+                    "base": base,
+                    "epochs": 60,
+                    "imgsz": 640,
+                    "batch": 16,
+                    "lr0": 0.001,
+                    "lrf": 0.001,
+                    "patience": 20,
+                    "device": "cuda:0",
+                    "project": runs,
+                    "name": "exp2",
+                    "result_file": os.path.join(tmp, "r.json"),
+                },
+            )
+            self.assertEqual(cmd[:2], [py, "worker.py"])
+            self.assertEqual(cmd[cmd.index("--data") + 1], data)
+            self.assertEqual(cmd[cmd.index("--base") + 1], base)
+            self.assertEqual(cmd[cmd.index("--epochs") + 1], "60")
+            self.assertEqual(cmd[cmd.index("--name") + 1], "exp2")
+            self.assertEqual(cmd[cmd.index("--result-file") + 1], os.path.join(tmp, "r.json"))
+
+    def test_default_train_python_prefers_shared_runtime_base(self):
+        from unittest import mock as umock
+
+        from zajx_mocap_annotation.mcrec import train_dialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with umock.patch.object(train_dialog, "get_app_root_dir", return_value=tmp):
+                self.assertEqual(train_dialog.default_train_python(), "")
+            base = os.path.join(tmp, "data", "runtime-base", "py312-torch271-cu128")
+            os.makedirs(base)
+            with open(os.path.join(base, "python.exe"), "wb") as f:
+                f.write(b"py")
+            with umock.patch.object(train_dialog, "get_app_root_dir", return_value=tmp):
+                self.assertEqual(train_dialog.default_train_python(), os.path.join(base, "python.exe"))
+
+    def test_default_dataset_yaml_reads_detect_registry(self):
+        from unittest import mock as umock
+
+        from zajx_mocap_annotation.mcrec import train_dialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            yaml = os.path.join(tmp, "data.yaml")
+            with open(yaml, "w", encoding="utf-8") as f:
+                f.write("names: {0: lantern}\n")
+            fake = [
+                {"task": "pose", "yaml_path": os.path.join(tmp, "nope.yaml")},
+                {"task": "detect", "yaml_path": yaml},
+            ]
+            with umock.patch.object(train_dialog, "recent_exports", return_value=fake):
+                self.assertEqual(train_dialog.default_dataset_yaml(), yaml)
+            with umock.patch.object(train_dialog, "recent_exports", return_value=[]):
+                self.assertEqual(train_dialog.default_dataset_yaml(), "")
+
+    def test_worker_script_reports_missing_ultralytics(self):
+        import subprocess
+
+        from zajx_mocap_annotation.mcrec.providers.process_client import worker_script_path
+
+        script = worker_script_path("yolo_train_worker.py")
+        self.assertTrue(os.path.isfile(script))
+        with tempfile.TemporaryDirectory() as tmp:
+            data = os.path.join(tmp, "data.yaml")
+            with open(data, "w", encoding="utf-8") as f:
+                f.write("names: {0: lantern}\n")
+            base = os.path.join(tmp, "best.pt")
+            with open(base, "wb") as f:
+                f.write(b"pt")
+            result_file = os.path.join(tmp, "result.json")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--data",
+                    data,
+                    "--base",
+                    base,
+                    "--epochs",
+                    "1",
+                    "--project",
+                    os.path.join(tmp, "runs"),
+                    "--name",
+                    "smoke",
+                    "--result-file",
+                    result_file,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("__TRAIN_FAILED__", proc.stdout)
+            with open(result_file, encoding="utf-8") as f:
+                payload = json.load(f)
+            self.assertFalse(payload["ok"])
+            self.assertIn("ultralytics", payload["error"])
+
+
+@unittest.skipUnless(_qt_available(), "PySide6 not installed in this interpreter")
+class TrainDialogWidgetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_train_dialog_fields_running_state_and_markers(self):
+        from PySide6.QtCore import QSettings
+
+        from zajx_mocap_annotation.mcrec.train_dialog import TrainYoloDialog
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        qs = QSettings("ZAJX", "MocapAnnotation")
+        keys = (
+            "mcrec/train_data", "mcrec/train_base_weights", "mcrec/train_python",
+            "mcrec/train_runs_dir", "mcrec/train_name", "mcrec/train_epochs",
+            "mcrec/train_batch", "mcrec/train_imgsz", "mcrec/train_patience",
+            "mcrec/train_lr0", "mcrec/train_lrf",
+        )
+        saved = {key: qs.value(key) for key in keys}
+        for key in keys:
+            qs.remove(key)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                session_dir = make_recording(tmp, write_images=True)
+                window = McrecReviewWindow(
+                    session_dir=session_dir,
+                    project_path=os.path.join(tmp, "overlay.zajx_mocap_annotation.json"),
+                )
+                window.show()
+                self.app.processEvents()
+                try:
+                    dialog = TrainYoloDialog(window)
+                    try:
+                        for name in (
+                            "edit_data", "edit_base", "edit_python", "edit_runs", "edit_name",
+                            "edit_epochs", "edit_batch", "edit_imgsz", "edit_patience", "edit_lr0", "edit_lrf",
+                            "btn_browse_data", "btn_recent_data", "btn_browse_base", "btn_browse_python",
+                            "btn_browse_runs",
+                        ):
+                            self.assertTrue(hasattr(dialog, name), name)
+                        self.assertEqual(dialog.edit_epochs.text(), "60")
+                        self.assertEqual(dialog.edit_batch.text(), "16")
+                        self.assertEqual(dialog.edit_imgsz.text(), "640")
+                        self.assertTrue(dialog.btn_start.isEnabled())
+                        self.assertFalse(dialog.btn_stop.isEnabled())
+                        self.assertFalse(dialog.btn_apply.isEnabled())
+                        dialog._handle_line(
+                            '__TRAIN_EPOCH__ {"epoch": 2, "total": 60, "map50": 0.512, '
+                            '"map50_95": 0.301, "precision": 0.8, "recall": 0.7}'
+                        )
+                        self.assertEqual(dialog.progress.maximum(), 60)
+                        self.assertEqual(dialog.progress.value(), 2)
+                        self.assertIn("epoch 2/60", dialog.lbl_status.text())
+                        dialog._handle_line('__TRAIN_DONE__ {"ok": true, "save_dir": "D:/x", "best": "D:/x/weights/best.pt"}')
+                        self.assertTrue(dialog._done_payload.get("ok"))
+                        dialog._set_running(True)
+                        self.assertTrue(window._ai_busy)
+                        self.assertFalse(dialog.btn_start.isEnabled())
+                        self.assertTrue(dialog.btn_stop.isEnabled())
+                        dialog._set_running(False)
+                        self.assertFalse(window._ai_busy)
+                        self.assertTrue(dialog.btn_start.isEnabled())
+                    finally:
+                        dialog.close()
+                        dialog.deleteLater()
+                        self.app.processEvents()
+                finally:
+                    window.close()
+                    window.deleteLater()
+                    self.app.processEvents()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    qs.remove(key)
+                else:
+                    qs.setValue(key, value)
+
+
 if __name__ == "__main__":
     unittest.main()
