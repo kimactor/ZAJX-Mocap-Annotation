@@ -3846,12 +3846,20 @@ class ReviewWindowSmokeTests(unittest.TestCase):
 class _FakeVlmServer:
     """Tiny OpenAI-compatible /v1/models + /v1/chat/completions stub on 127.0.0.1."""
 
-    def __init__(self, reply: str = "lantern 92", good_key: str = "sk-good"):
+    def __init__(
+        self,
+        reply: str = "lantern 92",
+        good_key: str = "sk-good",
+        context_length: int = 131072,
+        max_tokens_limit: int = 0,
+    ):
         import http.server
         import threading
 
         self.reply = reply
         self.good_key = good_key
+        self.context_length = int(context_length)
+        self.max_tokens_limit = int(max_tokens_limit)
         self.requests: list[dict] = []
         owner = self
 
@@ -3877,7 +3885,20 @@ class _FakeVlmServer:
                 if not self._authorized():
                     return
                 if self.path.rstrip("/").endswith("/v1/models"):
-                    self._send(200, {"object": "list", "data": [{"id": "fake-vlm", "object": "model"}]})
+                    self._send(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": "fake-vlm",
+                                    "object": "model",
+                                    "context_length": owner.context_length,
+                                    "meta": {"n_ctx": owner.context_length},
+                                }
+                            ],
+                        },
+                    )
                     return
                 self._send(404, {"error": {"message": "not found"}})
 
@@ -3887,6 +3908,9 @@ class _FakeVlmServer:
                 length = int(self.headers.get("Content-Length") or 0)
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 owner.requests.append(payload)
+                if owner.max_tokens_limit and int(payload.get("max_tokens") or 0) > owner.max_tokens_limit:
+                    self._send(400, {"error": {"message": "max_tokens too large"}})
+                    return
                 content = payload.get("messages", [{}])[0].get("content")
                 has_image = isinstance(content, list) and any(
                     part.get("type") == "image_url"
@@ -3979,6 +4003,17 @@ class VlmClientTests(unittest.TestCase):
             self.assertFalse(ok_key)
             self.assertIn("401", message_key)
             self.assertFalse(vlm_client.test_connection("", "m", "", timeout=1)[0])
+            from unittest import mock as umock
+
+            with umock.patch.object(vlm_client, "_request_json", return_value={"data": []}):
+                ok_empty, message_empty = vlm_client.test_connection(server.base_url, "fake-vlm", "sk-good", timeout=5)
+            self.assertFalse(ok_empty)
+            self.assertIn("没有已加载的模型", message_empty)
+            self.assertEqual(vlm_client.resolve_max_tokens(server.base_url, "fake-vlm", "sk-good", timeout=5), 131072)
+            self.assertEqual(
+                vlm_client.resolve_max_tokens(server.base_url, "missing", "sk-good", timeout=5),
+                vlm_client.MAX_TOKENS_FALLBACK,
+            )
 
             with tempfile.TemporaryDirectory() as tmp:
                 img = os.path.join(tmp, "frame.png")
@@ -3986,11 +4021,23 @@ class VlmClientTests(unittest.TestCase):
                 result = vlm_client.classify_box(server.base_url, "fake-vlm", "sk-good", img, [10.0, 8.0, 40.0, 36.0], timeout=5)
                 self.assertEqual(result["verdict"], "lantern")
                 self.assertEqual(result["confidence"], 92)
+                self.assertEqual(server.requests[-1]["max_tokens"], vlm_client.MAX_TOKENS_FALLBACK)
                 self.assertTrue(
                     any(part.get("type") == "image_url" for part in server.requests[-1]["messages"][0]["content"])
                 )
+                limited = _FakeVlmServer(reply="not_lantern 81", good_key="sk-good", max_tokens_limit=8192)
+                try:
+                    retried = vlm_client.classify_box(
+                        limited.base_url, "fake-vlm", "sk-good", img, [10.0, 8.0, 40.0, 36.0], timeout=5
+                    )
+                    self.assertEqual(retried["verdict"], "not_lantern")
+                    self.assertEqual(limited.requests[0]["max_tokens"], vlm_client.MAX_TOKENS_FALLBACK)
+                    self.assertEqual(limited.requests[-1]["max_tokens"], 8192)
+                finally:
+                    limited.close()
                 decided = []
                 completed = []
+                before_worker = len(server.requests)
                 worker = VlmReviewWorker(
                     [
                         {"id": "obj:0:0:3:0", "image_path": img, "bbox": [10.0, 8.0, 40.0, 36.0], "title": "object lantern #3"},
@@ -4011,6 +4058,9 @@ class VlmClientTests(unittest.TestCase):
                 self.assertEqual(completed[0]["lantern"], 2)
                 self.assertEqual(completed[0]["total"], 2)
                 self.assertFalse(completed[0]["cancelled"])
+                worker_requests = server.requests[before_worker:]
+                self.assertEqual(len(worker_requests), 2)
+                self.assertTrue(all(req["max_tokens"] == 131072 for req in worker_requests))
         finally:
             server.close()
 

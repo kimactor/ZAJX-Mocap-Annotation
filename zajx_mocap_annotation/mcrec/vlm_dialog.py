@@ -37,7 +37,7 @@ from .project import (
     OverlayProject,
     items_for_camera,
 )
-from .providers.vlm_client import classify_box, decide_action
+from .providers.vlm_client import classify_box, decide_action, resolve_max_tokens
 from .session import MCRecSession
 
 _SAVE_EVERY = 25
@@ -117,6 +117,8 @@ class VlmReviewWorker(QThread):
         executor = cf.ThreadPoolExecutor(max_workers=self.concurrency)
         futures = {}
         try:
+            # Local tokens are free: let the model think up to its full context length.
+            max_tokens = resolve_max_tokens(self.base_url, self.model, self.api_key)
             for item in self.items:
                 if self._cancel.is_set():
                     counts["cancelled"] = True
@@ -129,6 +131,7 @@ class VlmReviewWorker(QThread):
                     item["image_path"],
                     item["bbox"],
                     self.timeout,
+                    max_tokens,
                 )
                 futures[future] = item
             done = 0

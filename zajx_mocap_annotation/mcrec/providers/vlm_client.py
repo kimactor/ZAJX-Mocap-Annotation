@@ -27,7 +27,8 @@ VLM_PROMPT = (
 )
 
 _VERDICT_RE = re.compile(r"(not_lantern|lantern|uncertain)\D{0,20}(\d{1,3})?")
-_DEFAULT_MAX_TOKENS = 900
+MAX_TOKENS_FALLBACK = 262144
+_MAX_TOKENS_RETRY = 8192
 
 
 def api_url(base_url: str, path: str) -> str:
@@ -169,6 +170,27 @@ def crop_box_data_url(
     return "data:image/jpeg;base64," + encoded
 
 
+def resolve_max_tokens(base_url: str, model: str, api_key: str, timeout: float = 8.0) -> int:
+    """Read the model's context length from GET /models; fallback to MAX_TOKENS_FALLBACK."""
+    try:
+        body = _request_json("GET", api_url(base_url, "models"), None, api_key, timeout)
+    except Exception:  # noqa: BLE001 - metadata is optional; fall back to the default budget
+        return MAX_TOKENS_FALLBACK
+    items = body.get("data") if isinstance(body, dict) else None
+    for entry in items or []:
+        if not isinstance(entry, dict) or str(entry.get("id") or "") != str(model):
+            continue
+        meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+        for value in (entry.get("context_length"), entry.get("max_model_len"), meta.get("n_ctx")):
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if number > 0:
+                return number
+    return MAX_TOKENS_FALLBACK
+
+
 def classify_box(
     base_url: str,
     model: str,
@@ -176,6 +198,7 @@ def classify_box(
     image_path: str,
     bbox: list[float],
     timeout: float = 60.0,
+    max_tokens: int = MAX_TOKENS_FALLBACK,
 ) -> dict:
     """Ask the VLM whether the boxed object is a lantern; returns verdict/confidence/content."""
     data_url = crop_box_data_url(image_path, bbox)
@@ -190,10 +213,19 @@ def classify_box(
                 ],
             }
         ],
-        "max_tokens": _DEFAULT_MAX_TOKENS,
+        "max_tokens": int(max_tokens),
         "temperature": 0,
     }
-    body = _request_json("POST", api_url(base_url, "chat/completions"), payload, api_key, timeout)
+    url = api_url(base_url, "chat/completions")
+    try:
+        body = _request_json("POST", url, payload, api_key, timeout)
+    except urllib.error.HTTPError as exc:
+        # Some servers reject max_tokens larger than the remaining context; retry with a modest cap.
+        if exc.code in (400, 413, 422) and int(max_tokens) > _MAX_TOKENS_RETRY:
+            payload["max_tokens"] = _MAX_TOKENS_RETRY
+            body = _request_json("POST", url, payload, api_key, timeout)
+        else:
+            raise
     try:
         message = body["choices"][0]["message"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -223,7 +255,7 @@ def test_connection(base_url: str, model: str, api_key: str, timeout: float = 12
     items = body.get("data") if isinstance(body, dict) else None
     ids = [str(item.get("id")) for item in (items or []) if isinstance(item, dict) and item.get("id")]
     if not ids:
-        return False, "已连接服务，但未返回可用模型列表"
+        return False, "已连接服务，但当前没有已加载的模型（请先在服务端加载模型）"
     if model_name not in ids:
         sample = ", ".join(ids[:4])
         return False, f"已连接服务，但模型列表中没有 {model_name}（可用：{sample}）"

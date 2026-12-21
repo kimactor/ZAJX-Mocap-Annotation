@@ -21,6 +21,15 @@
 > Older entries: see DEVLOG-archive/ (DEVLOG-20261218_01.md: Change #7 down to Change #1; DEVLOG-20261221_01.md: Change #11 down to Change #8).
 
 
+## [2026-12-21 19:05] Change #25: Use the model's full context length as VLM max_tokens
+- **Purpose**: The user asked to give max_tokens the model's maximum since local tokens are free; the previous 900-token cap was arbitrary. Also the live server had idle-unloaded the model (GET /models returned {"data": []}, chat returned HTTP 409 "That model ID is not loaded"), exposing a readiness-message gap.
+- **Approach**: Resolve the budget from GET /models once per batch (context_length, then max_model_len, then meta.n_ctx; fallback 262144); pass it to every classify_box call. If a server rejects oversized max_tokens with HTTP 400/413/422, retry the request once with 8192. Clarify test_connection when the model list is empty (server reachable but no loaded model; ask to load a model on the server) and keep the missing-model message for non-empty lists.
+- **Decision**: Added MAX_TOKENS_FALLBACK = 262144, resolve_max_tokens, max_tokens parameter on classify_box with limited-cap retry; VlmReviewWorker resolves once before submitting futures; test_connection empty-list message updated.
+- **Files**: zajx_mocap_annotation/mcrec/providers/vlm_client.py, zajx_mocap_annotation/mcrec/vlm_dialog.py, zajx_mocap_annotation/tests/test_mcrec.py, AGENTS.md, DEVLOG.md.
+- **Risks**: Servers that validate max_tokens against the remaining context are handled by the single 8192 retry; without a small cap a degenerate loop could produce very long reasoning (EOS expected; per-request timeout still bounds it). The live server was not loaded during this change, so accepting 262144 on strata was not re-verified live; when the model is loaded again the worker will send context_length (observed earlier: 262144).
+- **Verification**: 83 unittest cases pass, now also asserting resolve_max_tokens uses /models context_length (131072 in the fake server) and falls back to 262144 for unknown models; classify_box sends the fallback 262144 by default; a fake server enforcing max_tokens_limit=8192 rejects the first request and accepts the 8192 retry; VlmReviewWorker requests carry the resolved 131072 budget for every box. Live probe: GET /models 200 {"object":"list","data":[]}, POST chat 409 "not loaded" (idle unload confirmed).
+- **Lesson**: Local OpenAI-compatible servers may idle-unload models; readiness checks must distinguish "server reachable but no model loaded" from "model name missing", and auto max_tokens must come from server metadata with a safe fallback retry because engines differ in how they validate max_tokens against context.
+
 ## [2026-12-21 18:52] Change #24: Archive DEVLOG Changes #8-#11 to keep log within size limit
 - **Purpose**: DEVLOG.md reached 65,046 bytes (~63.5 KiB) after Change #23, at the edge of the 64 KB limit.
 - **Approach**: Split off the oldest contiguous entries (Change #11 down to Change #8) unchanged into a dated archive file, point the header to both archives, and record the archive action itself.
