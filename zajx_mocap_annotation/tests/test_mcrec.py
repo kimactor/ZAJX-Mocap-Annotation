@@ -1332,6 +1332,115 @@ class DataNavigationTests(unittest.TestCase):
                 app.processEvents()
 
 
+class ContinuousReviewTests(unittest.TestCase):
+    def _make_fixture(self, tmp: str) -> str:
+        session_dir = make_recording(tmp, write_images=True)
+        obj_path = os.path.join(session_dir, "object", "frame_000002.json")
+        with open(obj_path, encoding="utf-8") as f:
+            obj = json.load(f)
+        for group in obj["objects_2d"]:
+            if group["cam_id"] == 1:
+                group["detections"].append(_object_detection(track_id=9, label=0, confidence=0.7))
+        _dump(obj_path, obj)
+        return session_dir
+
+    def test_pending_view_scan_is_camera_major_with_wrap(self):
+        from zajx_mocap_annotation.mcrec.navigation import (
+            find_first_pending_view,
+            find_next_pending_view,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = self._make_fixture(tmp)
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.zajx_mocap_annotation.json"))
+            objects_only = lambda item: item.kind == KIND_OBJECT
+            # Camera-major order: finish cam0 frames before moving to cam1.
+            self.assertEqual(find_first_pending_view(session, project, objects_only), ((0, 0), 0, 0, 0))
+            self.assertEqual(find_next_pending_view(session, project, 0, 0, objects_only), ((1, 2), 0, 0, 0))
+            project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+            self.assertEqual(find_first_pending_view(session, project, objects_only), ((1, 2), 0, 0, 0))
+
+            # Last object view: wrap finds nothing; totals cover confirmed/rejected + hidden pending skeletons.
+            view, confirmed, rejected, hidden = find_next_pending_view(session, project, 1, 2, objects_only)
+            self.assertIsNone(view)
+            self.assertEqual((confirmed, rejected, hidden), (1, 0, 3))
+
+            # A pending extra on cam0 frame1 is the next view after wrapping; rejecting removes it again.
+            extra_id = project.add_extra(KIND_OBJECT, 1, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="lantern", source="manual")
+            self.assertEqual(find_next_pending_view(session, project, 1, 2, objects_only), ((0, 1), 0, 0, 0))
+            project.apply_status(extra_id, STATUS_REJECTED)
+            project.apply_status("obj:2:1:9:0", STATUS_CONFIRMED)
+            view, confirmed, rejected, hidden = find_first_pending_view(session, project, objects_only)
+            self.assertIsNone(view)
+            self.assertEqual((confirmed, rejected, hidden), (2, 1, 3))
+
+    def test_window_continuous_review_advances_camera_major(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        from PySide6.QtCore import QSettings
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        settings = QSettings("ZAJX", "MocapAnnotation")
+        had_setting = settings.contains("mcrec/continuous_review")
+        original_setting = settings.value("mcrec/continuous_review", "true")
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.zajx_mocap_annotation.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            app.processEvents()
+            try:
+                window.chkContinuous.setChecked(True)
+                # Opening a session with continuous review selects the first pending item automatically.
+                self.assertEqual((window.frame_index, window.cam_id), (0, 0))
+                self.assertEqual(window.selected_id, "sk:0:0:7:0")
+
+                window._set_selected_status(STATUS_CONFIRMED)
+                self.assertEqual(window.selected_id, "obj:0:0:3:0")
+                window._set_selected_status(STATUS_REJECTED)
+                # cam0 frame0 done -> same camera next frame (cam0 frame1), not another camera.
+                self.assertEqual((window.frame_index, window.cam_id), (1, 0))
+                self.assertEqual(window.selected_id, "sk:1:0:15:0")
+                window._set_selected_status(STATUS_CONFIRMED)
+                # cam0 exhausted (frame2 empty) -> next camera with pending items (cam1 frame1).
+                self.assertEqual((window.frame_index, window.cam_id), (1, 1))
+                self.assertEqual(window.selected_id, "sk:1:1:3:0")
+                window._set_selected_status(STATUS_CONFIRMED)
+                # Everything reviewed: stay on the view and report completion with totals.
+                self.assertEqual((window.frame_index, window.cam_id), (1, 1))
+                self.assertIn("全部处理完成", window.lblStatus.text())
+                self.assertIn("已确认 3", window.lblStatus.text())
+                self.assertIn("已弃用 1", window.lblStatus.text())
+
+                # Manual view changes auto-select pending items only.
+                window._set_camera(0)
+                window._goto_frame(0)
+                self.assertIsNone(window.selected_id)
+                extra_id = window.project.add_extra(KIND_OBJECT, 2, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="lantern", source="manual")
+                window._goto_frame(2)
+                self.assertEqual((window.frame_index, window.cam_id), (2, 0))
+                self.assertEqual(window.selected_id, extra_id)
+
+                # Turning continuous review off restores the old stop-at-view-end behavior.
+                window.chkContinuous.setChecked(False)
+                window._set_selected_status(STATUS_CONFIRMED)
+                self.assertEqual((window.frame_index, window.cam_id), (2, 0))
+                self.assertIn("本相机当前帧已无待确认项", window.lblStatus.text())
+            finally:
+                window.close()
+                window.deleteLater()
+                app.processEvents()
+        if had_setting:
+            settings.setValue("mcrec/continuous_review", original_setting)
+        else:
+            settings.remove("mcrec/continuous_review")
+
+
 class ModelSettingsAndParsingTests(unittest.TestCase):
     def test_model_settings_roundtrip_and_partial_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3214,6 +3323,7 @@ class ReviewWindowSmokeTests(unittest.TestCase):
                 self.app.processEvents()
                 self.assertGreater(canvas.zoom_percent(), 150)
                 obj_id = "obj:0:0:3:0"
+                window._select_item(obj_id)  # auto-selection on open may pick the overlapping skeleton
                 base_bbox = list(window._item_by_id(obj_id).bbox)
                 start = canvas._to_view(14.0, 17.0)
                 end = canvas._to_view(18.0, 20.0)

@@ -54,7 +54,9 @@ from .navigation import (
     camera_has_data,
     extras_for_frame,
     find_first_data_frame,
+    find_first_pending_view,
     find_next_data_frame,
+    find_next_pending_view,
     find_prev_data_frame,
     first_camera_with_data,
     frame_has_raw_data,
@@ -585,6 +587,16 @@ class McrecReviewWindow(QMainWindow):
         self.btnConfirmAll.setToolTip("将当前帧当前相机下所有未弃用的骨架和物体标记为已确认（明确的人工确认动作）")
         panel_layout.addWidget(self.btnConfirmAll)
 
+        self.chkContinuous = QCheckBox("连续校对（自动选中下一待确认框）")
+        continuous_value = QSettings("ZAJX", "MocapAnnotation").value("mcrec/continuous_review", "true")
+        self.chkContinuous.setChecked(str(continuous_value).lower() not in ("false", "0", "no", ""))
+        self.chkContinuous.setToolTip(
+            "开启后：打开会话/切帧/切相机时自动选中当前视图中第一个待确认框，C 确认、X 弃用后自动选中本视图下一个待确认框；\n"
+            "本视图处理完自动按“同一相机下一帧 → 下一相机”的顺序跳到下一个有待确认框的视图（跳过无框/已处理完的视图），\n"
+            "全部处理完会提示完成。关闭则恢复手动点选。"
+        )
+        panel_layout.addWidget(self.chkContinuous)
+
         edit_row = QHBoxLayout()
         edit_row.setSpacing(6)
         self.btnAddBox = QPushButton("新增物体框")
@@ -796,6 +808,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnRevert.clicked.connect(self._revert_selected)
         self.btnConfirmAll.clicked.connect(self._confirm_all_in_camera)
         self.btnPlaceJoint.clicked.connect(self._on_place_joint_clicked)
+        self.chkContinuous.toggled.connect(self._on_continuous_toggled)
 
     def _shortcuts(self) -> None:
         def bind(key, callback):
@@ -905,6 +918,8 @@ class McrecReviewWindow(QMainWindow):
         self._batch_undo_snapshot = None
         self._update_history_buttons()
         self.canvas.reset_view()
+        if self._continuous_enabled():
+            self._start_continuous_review(fresh=not frame_valid)
         return True
 
     # ---------- schema/camera UI ----------
@@ -1000,6 +1015,8 @@ class McrecReviewWindow(QMainWindow):
         if self.project is not None:
             self.project.set_ui_state(cam_id=cam_id)
         self._reload_view(keep_selection=False)
+        if self._continuous_enabled():
+            self._select_first_pending()
 
     def _update_camera_buttons(self, frame=None) -> None:
         if self.session is None:
@@ -1030,6 +1047,8 @@ class McrecReviewWindow(QMainWindow):
         if self.project is not None:
             self.project.set_ui_state(frame_index=target)
         self._reload_view(keep_selection=False)
+        if self._continuous_enabled():
+            self._select_first_pending()
 
     def _jump_to_data_frame(self, target: Optional[int], prefix: str = "") -> bool:
         if self.session is None or self.project is None:
@@ -1047,6 +1066,8 @@ class McrecReviewWindow(QMainWindow):
         self.selected_id = None
         self.project.set_ui_state(frame_index=self.frame_index, cam_id=self.cam_id)
         self._reload_view(keep_selection=False)
+        if self._continuous_enabled():
+            self._select_first_pending()
         self.lblStatus.setText(f"{prefix}有数据帧 {self.frame_index} · cam {self.cam_id}")
         return True
 
@@ -1146,6 +1167,11 @@ class McrecReviewWindow(QMainWindow):
 
     def _on_auto_release_toggled(self, checked: bool) -> None:
         QSettings("ZAJX", "MocapAnnotation").setValue("mcrec/auto_release_model", "true" if checked else "false")
+
+    def _on_continuous_toggled(self, checked: bool) -> None:
+        QSettings("ZAJX", "MocapAnnotation").setValue("mcrec/continuous_review", "true" if checked else "false")
+        if checked and self.session is not None and self.project is not None and self.selected_id is None:
+            self._select_first_pending()
 
     def _on_layers_changed(self, *_args) -> None:
         if self._syncing:
@@ -1695,6 +1721,68 @@ class McrecReviewWindow(QMainWindow):
         self._reload_view(keep_selection=True, select_id=obs_id)
         self.lblStatus.setText(f"已记录修改（{STATUS_LABELS[STATUS_PENDING]}）: {item.title}")
 
+    # ---------- continuous review (triage) ----------
+    def _continuous_enabled(self) -> bool:
+        return bool(self.chkContinuous.isChecked())
+
+    def _select_first_pending(self) -> bool:
+        pending = [it for it in self._sorted_visible_items() if it.status == STATUS_PENDING]
+        if not pending:
+            return False
+        self._select_item(pending[0].id)
+        return True
+
+    def _goto_view(self, frame_index: int, cam_id: int) -> None:
+        if self.session is None or self.project is None or cam_id not in self.session.cameras:
+            return
+        self._cancel_placement()
+        self.frame_index = max(0, min(self.session.total_frames - 1, int(frame_index)))
+        self.cam_id = int(cam_id)
+        self.selected_id = None
+        self.project.set_ui_state(frame_index=self.frame_index, cam_id=self.cam_id)
+        self._reload_view(keep_selection=False)
+
+    @staticmethod
+    def _review_complete_text(confirmed: int, rejected: int, hidden: int = 0) -> str:
+        text = f"连续校对：本会话待确认项已全部处理完成（已确认 {confirmed} · 已弃用 {rejected}）"
+        if hidden:
+            text += f"；另有 {hidden} 个待确认被当前筛选隐藏"
+        return text
+
+    def _start_continuous_review(self, fresh: bool = False) -> None:
+        if not self._continuous_enabled() or self.session is None or self.project is None or self.cam_id is None:
+            return
+        if fresh:
+            view, confirmed, rejected, hidden = find_first_pending_view(
+                self.session, self.project, self._visible_in_ui
+            )
+            if view is None:
+                self.lblStatus.setText(self._review_complete_text(confirmed, rejected, hidden))
+                return
+            if view != (self.cam_id, self.frame_index):
+                self._goto_view(view[1], view[0])
+            self._select_first_pending()
+            return
+        if self._select_first_pending():
+            return
+        self._advance_to_next_pending_view()
+
+    def _advance_to_next_pending_view(self, prefix: str = "") -> bool:
+        """Jump to the next view with pending items (camera-major order, wraps around)."""
+        view, confirmed, rejected, hidden = find_next_pending_view(
+            self.session, self.project, self.cam_id, self.frame_index, self._visible_in_ui
+        )
+        if view is None:
+            self.lblStatus.setText(prefix + self._review_complete_text(confirmed, rejected, hidden))
+            return False
+        self._goto_view(view[1], view[0])
+        self._select_first_pending()
+        pending_count = sum(1 for it in self._sorted_visible_items() if it.status == STATUS_PENDING)
+        self.lblStatus.setText(
+            prefix + f"连续校对：下一待确认视图 帧 {self.frame_index} · cam {self.cam_id}（待确认 {pending_count}）"
+        )
+        return True
+
     def _set_selected_status(self, status: str, advance: bool = True) -> None:
         item = self._item_by_id(self.selected_id)
         if item is None or self.project is None:
@@ -1713,13 +1801,20 @@ class McrecReviewWindow(QMainWindow):
 
         # Move to the next pending item in this camera/frame after a review decision.
         self._reload_view(keep_selection=True, select_id=obs_id)
+        label = STATUS_LABELS.get(status, status)
         next_id = None
         if advance:
             pending = [it.id for it in self._sorted_visible_items() if it.status == STATUS_PENDING]
             next_id = pending[0] if pending else None
-        self._select_item(next_id if next_id is not None else obs_id)
-        label = STATUS_LABELS.get(status, status)
-        self.lblStatus.setText(f"已标记为{label}: {item.title}" + (f"；下一项: {self._item_by_id(next_id).title}" if next_id else "；本相机当前帧已无待确认项"))
+        if next_id is not None:
+            self._select_item(next_id)
+            self.lblStatus.setText(f"已标记为{label}: {item.title}；下一项: {self._item_by_id(next_id).title}")
+            return
+        if advance and self._continuous_enabled():
+            self._advance_to_next_pending_view(f"已标记为{label}: {item.title}；")
+            return
+        self._select_item(obs_id)
+        self.lblStatus.setText(f"已标记为{label}: {item.title}；本相机当前帧已无待确认项")
 
     def _confirm_all_in_camera(self, skip_dialog: bool = False) -> None:
         if self.project is None:
