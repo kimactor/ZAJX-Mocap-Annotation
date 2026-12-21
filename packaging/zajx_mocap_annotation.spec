@@ -2,8 +2,20 @@
 # Build with:
 #   C:\Users\max\miniconda3\envs\label\python.exe -m PyInstaller packaging\zajx_mocap_annotation.spec --noconfirm
 import os
+import sys
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
+
+# Conda keeps runtime DLLs that Python extension modules depend on in
+# <env>/Library/bin, which PyInstaller's binary analysis does not search by
+# default. Bundle them explicitly: _ctypes needs ffi-8.dll (used by DPAPI key
+# encryption); the others avoid latent failures for lzma/bz2/expat imports.
+binaries = []
+conda_bin = os.path.join(sys.prefix, "Library", "bin")
+for dll_name in ("ffi-8.dll", "liblzma.dll", "libbz2.dll", "libexpat.dll"):
+    dll_path = os.path.join(conda_bin, dll_name)
+    if os.path.isfile(dll_path):
+        binaries.append((dll_path, "."))
 
 datas = []
 skeletons_dir = os.path.join(ROOT, "zajx_mocap_annotation", "config", "skeletons")
@@ -31,7 +43,7 @@ if os.path.isdir(vendor_dir):
 a = Analysis(
     [os.path.join(ROOT, "packaging", "zajx_mocap_annotation_launcher.py")],
     pathex=[ROOT],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=[],
     hookspath=[],

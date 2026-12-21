@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -386,6 +387,68 @@ class ModelConfigDialog(QDialog):
                 "local_clear": btn_clear,
             }
 
+        # VLM pre-review endpoint card (LAN OpenAI-compatible server; config only)
+        vlm_card, vlm_layout = self._make_card(vertical=True)
+        lbl_vlm = QLabel("VLM 预审（局域网大模型，如 Qwen4-VL）", objectName="rtCardTitle")
+        lbl_vlm_desc = QLabel(
+            "仅保存连接配置，供后续 VLM 预审检测框调用；API Key 使用 Windows DPAPI 加密保存"
+            "（仅当前 Windows 用户可解密），不会明文写入配置文件。",
+            objectName="rtHint",
+        )
+        lbl_vlm_desc.setWordWrap(True)
+        vlm_layout.addWidget(lbl_vlm)
+        vlm_layout.addWidget(lbl_vlm_desc)
+
+        vlm_row1 = QHBoxLayout()
+        vlm_row1.setSpacing(6)
+        vlm_row1.addWidget(QLabel("服务地址:", objectName="rtHint"))
+        self.edit_vlm_base_url = QLineEdit()
+        self.edit_vlm_base_url.setPlaceholderText("http://192.168.1.10:8000/v1")
+        self.edit_vlm_base_url.setToolTip("OpenAI 兼容接口的 base URL，例如 http://<局域网IP>:<端口>/v1")
+        vlm_row1.addWidget(self.edit_vlm_base_url, 1)
+        vlm_row1.addWidget(QLabel("模型名:", objectName="rtHint"))
+        self.edit_vlm_model = QLineEdit()
+        self.edit_vlm_model.setPlaceholderText("qwen4-vl")
+        self.edit_vlm_model.setFixedWidth(190)
+        self.edit_vlm_model.setToolTip("服务端注册的多模态模型名（需支持图片输入）")
+        vlm_row1.addWidget(self.edit_vlm_model)
+        vlm_layout.addLayout(vlm_row1)
+
+        vlm_row2 = QHBoxLayout()
+        vlm_row2.setSpacing(6)
+        vlm_row2.addWidget(QLabel("API Key:", objectName="rtHint"))
+        self.edit_vlm_api_key = QLineEdit()
+        self.edit_vlm_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_vlm_api_key.setPlaceholderText("未设置")
+        self.edit_vlm_api_key.setToolTip("只显示本次输入内容；失去焦点/保存后字段清空并以 DPAPI 加密写入配置")
+        vlm_row2.addWidget(self.edit_vlm_api_key, 1)
+        self.lbl_vlm_key_state = QLabel("", objectName="rtHint")
+        vlm_row2.addWidget(self.lbl_vlm_key_state)
+        self.btn_vlm_key_clear = QPushButton("清除密钥")
+        self.btn_vlm_key_clear.clicked.connect(self._clear_vlm_api_key)
+        vlm_row2.addWidget(self.btn_vlm_key_clear)
+        vlm_layout.addLayout(vlm_row2)
+
+        vlm_row3 = QHBoxLayout()
+        vlm_row3.setSpacing(6)
+        vlm_row3.addWidget(QLabel("并发请求:", objectName="rtHint"))
+        self.spin_vlm_concurrency = QSpinBox()
+        self.spin_vlm_concurrency.setRange(1, 32)
+        self.spin_vlm_concurrency.setFixedWidth(64)
+        self.spin_vlm_concurrency.setToolTip("同时发往 VLM 服务的最大请求数")
+        vlm_row3.addWidget(self.spin_vlm_concurrency)
+        vlm_row3.addSpacing(12)
+        vlm_row3.addWidget(QLabel("超时(秒):", objectName="rtHint"))
+        self.spin_vlm_timeout = QSpinBox()
+        self.spin_vlm_timeout.setRange(5, 600)
+        self.spin_vlm_timeout.setSingleStep(5)
+        self.spin_vlm_timeout.setFixedWidth(72)
+        self.spin_vlm_timeout.setToolTip("单次 VLM 请求超时时间（秒）")
+        vlm_row3.addWidget(self.spin_vlm_timeout)
+        vlm_row3.addStretch(1)
+        vlm_layout.addLayout(vlm_row3)
+        cards_layout.addWidget(vlm_card)
+
         # Non-environment options (device, YOLO confidence threshold)
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
@@ -435,6 +498,20 @@ class ModelConfigDialog(QDialog):
             self.edit_yolo_conf.setValue(0.25)
         self.edit_device.editingFinished.connect(self._on_advanced_changed)
         self.edit_yolo_conf.editingFinished.connect(self._on_advanced_changed)
+
+        self.edit_vlm_base_url.setText(str(getattr(settings, "vlm_base_url", "") or ""))
+        self.edit_vlm_model.setText(str(getattr(settings, "vlm_model", "") or ""))
+        self.spin_vlm_concurrency.setValue(max(1, int(getattr(settings, "vlm_concurrency", 4) or 4)))
+        self.spin_vlm_timeout.setValue(max(5, int(float(getattr(settings, "vlm_timeout", 60.0) or 60.0))))
+        self._refresh_vlm_key_state()
+        for widget in (
+            self.edit_vlm_base_url,
+            self.edit_vlm_model,
+            self.edit_vlm_api_key,
+            self.spin_vlm_concurrency,
+            self.spin_vlm_timeout,
+        ):
+            widget.editingFinished.connect(self._on_advanced_changed)
 
         self.controller.progress.connect(self._on_progress)
         self.controller.busyChanged.connect(self._on_busy_changed)
@@ -486,11 +563,53 @@ class ModelConfigDialog(QDialog):
         self._start_task("uninstall_bundle", bundle_id, _bundle_title(bundle_id))
 
     # ---------- settings / persistence ----------
+    def _refresh_vlm_key_state(self) -> None:
+        stored = bool(str(getattr(self.settings, "vlm_api_key", "") or ""))
+        self.lbl_vlm_key_state.setText("已保存（加密）" if stored else "未设置")
+        self.edit_vlm_api_key.setPlaceholderText("已加密保存；留空保持不变" if stored else "未设置（保存后加密存储）")
+        self.btn_vlm_key_clear.setEnabled((not self._ui_busy) and stored)
+
+    def _sync_vlm_fields(self) -> bool:
+        changed = False
+        for attr, widget in (
+            ("vlm_base_url", self.edit_vlm_base_url),
+            ("vlm_model", self.edit_vlm_model),
+        ):
+            value = widget.text().strip()
+            if str(getattr(self.settings, attr, "") or "") != value:
+                setattr(self.settings, attr, value)
+                changed = True
+        key = self.edit_vlm_api_key.text().strip()
+        if key and key != str(getattr(self.settings, "vlm_api_key", "") or ""):
+            self.settings.vlm_api_key = key
+            self.edit_vlm_api_key.clear()
+            changed = True
+        concurrency = int(self.spin_vlm_concurrency.value())
+        if int(getattr(self.settings, "vlm_concurrency", 4) or 4) != concurrency:
+            self.settings.vlm_concurrency = concurrency
+            changed = True
+        timeout = float(self.spin_vlm_timeout.value())
+        if abs(float(getattr(self.settings, "vlm_timeout", 60.0) or 60.0) - timeout) > 1e-9:
+            self.settings.vlm_timeout = timeout
+            changed = True
+        if changed:
+            self._refresh_vlm_key_state()
+        return changed
+
+    def _clear_vlm_api_key(self) -> None:
+        if not str(getattr(self.settings, "vlm_api_key", "") or ""):
+            return
+        self.settings.vlm_api_key = ""
+        self.edit_vlm_api_key.clear()
+        self._settings_dirty = True
+        self._refresh_vlm_key_state()
+        self._persist_settings()
+
     def _sync_advanced_fields(self) -> bool:
+        changed = self._sync_vlm_fields()
         device = self.edit_device.text().strip() or "cuda:0"
         self.edit_yolo_conf.interpretText()
         conf = float(self.edit_yolo_conf.value())
-        changed = False
         if str(getattr(self.settings, "device", "") or "") != device:
             self.settings.device = device
             changed = True
@@ -626,6 +745,17 @@ class ModelConfigDialog(QDialog):
             )
         self.edit_device.setEnabled(not busy)
         self.edit_yolo_conf.setEnabled(not busy)
+        for widget in (
+            self.edit_vlm_base_url,
+            self.edit_vlm_model,
+            self.edit_vlm_api_key,
+            self.spin_vlm_concurrency,
+            self.spin_vlm_timeout,
+        ):
+            widget.setEnabled(not busy)
+        self.btn_vlm_key_clear.setEnabled(
+            not busy and bool(str(getattr(self.settings, "vlm_api_key", "") or ""))
+        )
         self.btn_cancel_task.setEnabled(busy)
         # Closing remains allowed while a background task is running.
 

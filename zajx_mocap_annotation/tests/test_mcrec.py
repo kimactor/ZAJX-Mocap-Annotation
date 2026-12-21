@@ -1508,6 +1508,49 @@ class ModelSettingsAndParsingTests(unittest.TestCase):
             self.assertEqual(reloaded.sapiens2_python, "X:/envs/sapiens2/python.exe")
             self.assertEqual(reloaded.device, "cpu")
 
+    def test_vlm_settings_roundtrip_and_encrypted_api_key(self):
+        if os.name != "nt":
+            self.skipTest("Windows DPAPI required")
+        from zajx_mocap_annotation.mcrec.providers.model_config import protect_secret, unprotect_secret
+
+        secret = "sk-vlm-test-0123456789"
+        token = protect_secret(secret)
+        self.assertTrue(token.startswith("dpapi:"))
+        self.assertNotIn(secret, token)
+        self.assertEqual(unprotect_secret(token), secret)
+        self.assertEqual(unprotect_secret("dpapi:AAAA"), "")
+        self.assertEqual(unprotect_secret("plain-text"), "")
+        self.assertEqual(protect_secret(""), "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "models.json")
+            settings = load_model_settings(path)
+            settings.vlm_base_url = "http://192.168.1.50:8000/v1"
+            settings.vlm_model = "qwen4-vl"
+            settings.vlm_api_key = secret
+            settings.vlm_concurrency = 6
+            settings.vlm_timeout = 90.0
+            save_model_settings(settings, path)
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+            self.assertNotIn(secret, raw)
+            data = json.loads(raw)
+            self.assertNotIn("vlm_api_key", data)
+            self.assertTrue(data["vlm_api_key_enc"].startswith("dpapi:"))
+            reloaded = load_model_settings(path)
+            self.assertEqual(reloaded.vlm_base_url, "http://192.168.1.50:8000/v1")
+            self.assertEqual(reloaded.vlm_model, "qwen4-vl")
+            self.assertEqual(reloaded.vlm_api_key, secret)
+            self.assertEqual(reloaded.vlm_concurrency, 6)
+            self.assertEqual(reloaded.vlm_timeout, 90.0)
+
+            # A corrupt/foreign token yields an empty key without breaking other fields.
+            data["vlm_api_key_enc"] = "dpapi:AAAA"
+            _dump(path, data)
+            broken = load_model_settings(path)
+            self.assertEqual(broken.vlm_api_key, "")
+            self.assertEqual(broken.vlm_model, "qwen4-vl")
+
     def test_locateanything_parse_answer(self):
         raw = (
             "<ref>person</ref><box><762><306><999><798></box>"
@@ -2235,6 +2278,60 @@ class ReviewWindowSmokeTests(unittest.TestCase):
                 self.assertEqual(settings.sapiens2_python, "")
                 self.assertEqual(dialog._bundle_widgets["sapiens2-pose-1b"]["local_edit"].text(), "")
                 self.assertEqual(settings.locateanything_model_dir, local_locate_dir)
+            finally:
+                dialog.deleteLater()
+
+    def test_model_config_dialog_vlm_settings_and_encrypted_key(self):
+        if os.name != "nt":
+            self.skipTest("Windows DPAPI required")
+        from zajx_mocap_annotation.mcrec.providers.model_config import (
+            ModelSettings,
+            load_model_settings,
+            save_model_settings,
+        )
+        from zajx_mocap_annotation.mcrec.runtime_dialog import ModelConfigDialog
+        from zajx_mocap_annotation.mcrec.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = os.path.join(tmp, "mcrec_models.json")
+            manager = RuntimeManager(data_dir=os.path.join(tmp, "data"), revision="master")
+            settings = ModelSettings(
+                sapiens2_checkpoint="",
+                locateanything_model_dir="",
+                config_path=config_path,
+            )
+            dialog = ModelConfigDialog(manager, settings, lambda s: save_model_settings(s))
+            try:
+                self.assertEqual(dialog.lbl_vlm_key_state.text(), "未设置")
+                self.assertFalse(dialog.btn_vlm_key_clear.isEnabled())
+                from PySide6.QtWidgets import QLineEdit
+
+                self.assertEqual(dialog.edit_vlm_api_key.echoMode(), QLineEdit.EchoMode.Password)
+                dialog.edit_vlm_base_url.setText("http://192.168.1.50:8000/v1")
+                dialog.edit_vlm_model.setText("qwen4-vl")
+                dialog.edit_vlm_api_key.setText("sk-vlm-dialog-secret")
+                dialog.spin_vlm_concurrency.setValue(6)
+                dialog.spin_vlm_timeout.setValue(90)
+                dialog._finalize_settings()
+                self.assertEqual(settings.vlm_base_url, "http://192.168.1.50:8000/v1")
+                self.assertEqual(settings.vlm_model, "qwen4-vl")
+                self.assertEqual(settings.vlm_concurrency, 6)
+                self.assertEqual(settings.vlm_timeout, 90.0)
+                self.assertEqual(settings.vlm_api_key, "sk-vlm-dialog-secret")
+                self.assertEqual(dialog.edit_vlm_api_key.text(), "")
+                self.assertEqual(dialog.lbl_vlm_key_state.text(), "已保存（加密）")
+                self.assertTrue(dialog.btn_vlm_key_clear.isEnabled())
+                with open(config_path, encoding="utf-8") as f:
+                    raw = f.read()
+                self.assertNotIn("sk-vlm-dialog-secret", raw)
+                self.assertTrue(json.loads(raw)["vlm_api_key_enc"].startswith("dpapi:"))
+                self.assertEqual(load_model_settings(config_path).vlm_api_key, "sk-vlm-dialog-secret")
+
+                dialog._clear_vlm_api_key()
+                self.assertEqual(settings.vlm_api_key, "")
+                self.assertEqual(dialog.lbl_vlm_key_state.text(), "未设置")
+                self.assertEqual(load_model_settings(config_path).vlm_api_key, "")
+                self.assertEqual(load_model_settings(config_path).vlm_model, "qwen4-vl")
             finally:
                 dialog.deleteLater()
 
