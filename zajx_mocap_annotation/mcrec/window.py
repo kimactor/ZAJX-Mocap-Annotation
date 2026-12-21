@@ -79,6 +79,8 @@ from .runtime_dialog import ModelConfigDialog
 from .runtime_manager import RuntimeManager, default_data_dir
 from .runtime_tasks import RuntimeTaskController
 from .sources import (
+    CONFIRMED_COLOR,
+    REJECTED_COLOR,
     SOURCE_META,
     SOURCE_ORDER,
     normalize_source,
@@ -1283,7 +1285,9 @@ class McrecReviewWindow(QMainWindow):
     @staticmethod
     def _list_color(item: ReviewItem) -> QColor:
         if item.status == STATUS_REJECTED:
-            return QColor("#94a3b8")
+            return QColor(REJECTED_COLOR)
+        if item.status == STATUS_CONFIRMED:
+            return QColor(CONFIRMED_COLOR)
         return QColor(source_color_hex(item.source, item.kind))
 
     def _refresh_list(self) -> None:

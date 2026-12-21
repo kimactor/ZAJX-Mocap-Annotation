@@ -26,7 +26,7 @@ from .project import (
     ReviewItem,
 )
 from .skeletons import SkeletonSchema
-from .sources import REJECTED_COLOR, normalize_source, source_color_hex, source_label
+from .sources import CONFIRMED_COLOR, REJECTED_COLOR, normalize_source, source_color_hex, source_label
 
 HANDLE_RADIUS_PX = 8.0
 CORNER_RADIUS_PX = 6.0
@@ -536,6 +536,8 @@ class FrameCanvas(QWidget):
     def _status_color(self, item: ReviewItem) -> QColor:
         if item.status == STATUS_REJECTED:
             return QColor(REJECTED_COLOR)
+        if item.status == STATUS_CONFIRMED:
+            return QColor(CONFIRMED_COLOR)
         return QColor(source_color_hex(item.source, item.kind))
 
     def _item_bbox_view_polygon(self, item: ReviewItem) -> Optional[QPolygonF]:

@@ -28,6 +28,7 @@ SOURCE_ORDER = (
     "manual",
 )
 OBJECT_COLOR = "#f59e0b"
+CONFIRMED_COLOR = "#22c55e"
 REJECTED_COLOR = "#6b7280"
 
 

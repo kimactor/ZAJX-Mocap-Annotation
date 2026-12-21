@@ -1441,6 +1441,47 @@ class ContinuousReviewTests(unittest.TestCase):
             settings.remove("mcrec/continuous_review")
 
 
+class StatusColorTests(unittest.TestCase):
+    def test_confirmed_rejected_and_pending_have_distinct_colors(self):
+        try:
+            from PySide6.QtWidgets import QApplication
+        except ImportError:
+            self.skipTest("PySide6 not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        from zajx_mocap_annotation.mcrec.sources import CONFIRMED_COLOR, REJECTED_COLOR
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            project_path = os.path.join(tmp, "overlay.zajx_mocap_annotation.json")
+            window = McrecReviewWindow(session_dir=session_dir, project_path=project_path)
+            window.show()
+            app.processEvents()
+            try:
+                obj_id = "obj:0:0:3:0"
+                window._select_item(obj_id)
+                pending = window._item_by_id(obj_id)
+                self.assertEqual(pending.status, STATUS_PENDING)
+                # Pending keeps the source color (amber for raw MCIS objects).
+                self.assertEqual(window._list_color(pending).name(), "#f59e0b")
+                self.assertEqual(window.canvas._status_color(pending).name(), "#f59e0b")
+                window._set_selected_status(STATUS_CONFIRMED, advance=False)
+                confirmed = window._item_by_id(obj_id)
+                self.assertEqual(confirmed.status, STATUS_CONFIRMED)
+                self.assertEqual(window._list_color(confirmed).name(), CONFIRMED_COLOR)
+                self.assertEqual(window.canvas._status_color(confirmed).name(), CONFIRMED_COLOR)
+                window._set_selected_status(STATUS_REJECTED, advance=False)
+                rejected = window._item_by_id(obj_id)
+                self.assertEqual(rejected.status, STATUS_REJECTED)
+                self.assertEqual(window._list_color(rejected).name(), REJECTED_COLOR)
+                self.assertEqual(window.canvas._status_color(rejected).name(), REJECTED_COLOR)
+            finally:
+                window.close()
+                window.deleteLater()
+                app.processEvents()
+
+
 class ModelSettingsAndParsingTests(unittest.TestCase):
     def test_model_settings_roundtrip_and_partial_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
