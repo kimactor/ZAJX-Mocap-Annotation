@@ -12,7 +12,7 @@ import os
 from datetime import datetime
 from typing import Callable, Optional
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from zajx_mocap_annotation.config.paths import get_app_root_dir
 
 from .branding import app_icon, logo_pixmap
+from .providers.vlm_client import test_connection
 from .runtime_manager import (
     CATALOG_BUNDLE_IDS,
     RTM_POSE_VARIANTS,
@@ -166,6 +167,24 @@ def _recent_trained_weights(limit: int = 30) -> list[str]:
     return [path for _, path in found[: max(1, int(limit))]]
 
 
+class _VlmTestWorker(QThread):
+    done = Signal(bool, str)
+
+    def __init__(self, base_url: str, model: str, api_key: str, timeout: float = 8.0, parent=None):
+        super().__init__(parent)
+        self.base_url = base_url
+        self.model = model
+        self.api_key = api_key
+        self.timeout = float(timeout)
+
+    def run(self) -> None:
+        try:
+            ok, message = test_connection(self.base_url, self.model, self.api_key, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001 - report any error in the status label
+            ok, message = False, f"连接失败：{exc}"
+        self.done.emit(bool(ok), str(message))
+
+
 class ModelConfigDialog(QDialog):
     """Merged “模型配置”: model install/uninstall + local weights; background tasks survive closing."""
 
@@ -192,6 +211,7 @@ class ModelConfigDialog(QDialog):
         self._settings_dirty = False
         self._ui_busy = False
         self._rtm_synced: set[str] = set()
+        self._vlm_test_worker: Optional[_VlmTestWorker] = None
         self.setWindowTitle("模型配置")
         self.setMinimumWidth(920)
         self.resize(960, 780)
@@ -447,6 +467,17 @@ class ModelConfigDialog(QDialog):
         vlm_row3.addWidget(self.spin_vlm_timeout)
         vlm_row3.addStretch(1)
         vlm_layout.addLayout(vlm_row3)
+
+        vlm_row4 = QHBoxLayout()
+        vlm_row4.setSpacing(6)
+        self.btn_vlm_test = QPushButton("测试连通")
+        self.btn_vlm_test.setToolTip("用当前填写的服务地址/模型名/API Key 请求 {base}/models，校验连通性与模型是否存在（不改动设置）")
+        self.btn_vlm_test.clicked.connect(self._on_vlm_test_clicked)
+        vlm_row4.addWidget(self.btn_vlm_test)
+        self.lbl_vlm_test = QLabel("", objectName="rtHint")
+        self.lbl_vlm_test.setWordWrap(True)
+        vlm_row4.addWidget(self.lbl_vlm_test, 1)
+        vlm_layout.addLayout(vlm_row4)
         cards_layout.addWidget(vlm_card)
 
         # Non-environment options (device, YOLO confidence threshold)
@@ -605,6 +636,36 @@ class ModelConfigDialog(QDialog):
         self._refresh_vlm_key_state()
         self._persist_settings()
 
+    def _on_vlm_test_clicked(self) -> None:
+        if self._vlm_test_worker is not None and self._vlm_test_worker.isRunning():
+            return
+        base = self.edit_vlm_base_url.text().strip()
+        model = self.edit_vlm_model.text().strip()
+        if not base or not model:
+            self.lbl_vlm_test.setStyleSheet("color: #f87171; font-size: 11px;")
+            self.lbl_vlm_test.setText("请先填写服务地址和模型名")
+            return
+        key = self.edit_vlm_api_key.text().strip() or str(getattr(self.settings, "vlm_api_key", "") or "")
+        self.btn_vlm_test.setEnabled(False)
+        self.lbl_vlm_test.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_vlm_test.setText("测试中…")
+        worker = _VlmTestWorker(base, model, key, parent=self)
+        worker.done.connect(self._on_vlm_test_done)
+        self._vlm_test_worker = worker
+        worker.start()
+
+    def _on_vlm_test_done(self, ok: bool, message: str) -> None:
+        self.btn_vlm_test.setEnabled(not self._ui_busy)
+        self.lbl_vlm_test.setStyleSheet(
+            f"color: {'#4ade80' if ok else '#f87171'}; font-size: 11px;"
+        )
+        self.lbl_vlm_test.setText(message)
+
+    def _wait_vlm_test(self) -> None:
+        worker = getattr(self, "_vlm_test_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(9000)
+
     def _sync_advanced_fields(self) -> bool:
         changed = self._sync_vlm_fields()
         device = self.edit_device.text().strip() or "cuda:0"
@@ -756,6 +817,7 @@ class ModelConfigDialog(QDialog):
         self.btn_vlm_key_clear.setEnabled(
             not busy and bool(str(getattr(self.settings, "vlm_api_key", "") or ""))
         )
+        self.btn_vlm_test.setEnabled(not busy)
         self.btn_cancel_task.setEnabled(busy)
         # Closing remains allowed while a background task is running.
 
@@ -1024,12 +1086,15 @@ class ModelConfigDialog(QDialog):
     # ---------- close handling (never blocks on background tasks) ----------
     def accept(self) -> None:
         self._finalize_settings()
+        self._wait_vlm_test()
         super().accept()
 
     def reject(self) -> None:
         self._finalize_settings()
+        self._wait_vlm_test()
         super().reject()
 
     def closeEvent(self, event) -> None:
         self._finalize_settings()
+        self._wait_vlm_test()
         super().closeEvent(event)

@@ -63,6 +63,7 @@ from .navigation import (
 )
 from .gpu import check_vram_before_load, check_vram_for_providers
 from .locate_dialog import LocateAnythingDialog, parse_query_categories
+from .vlm_dialog import VlmReviewDialog
 from .prelabel import (
     apply_locateanything_result,
     apply_rtmo_result,
@@ -519,6 +520,13 @@ class McrecReviewWindow(QMainWindow):
             "单帧推理后默认已自动释放，批量预标注请用进度窗口取消。"
         )
         self.btnStopModel.setEnabled(False)
+        self.btnVlmReview = QPushButton("VLM 预审…")
+        self.btnVlmReview.setToolTip(
+            "用「模型配置」中配置的局域网 VLM 批量预审当前会话的待确认物体框：\n"
+            "明确是灯笼→自动确认，明确不是（光晕/吸顶灯等）→自动弃用，uncertain/低置信度/失败保留待确认；\n"
+            "范围与置信度阈值在弹窗中选择，整批可一次撤销（Ctrl+Z）。"
+        )
+        self.btnVlmReview.setEnabled(False)
         self.btnBatchPrelabel.setEnabled(False)
         self.btnYoloDetect.setEnabled(False)
         self.btnYoloPose.setEnabled(False)
@@ -527,6 +535,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnLocate.setEnabled(False)
         self.editQuery.setEnabled(False)
         ai_row.addWidget(self.btnBatchPrelabel)
+        ai_row.addWidget(self.btnVlmReview)
         ai_row.addWidget(self.btnStopModel)
         ai_row.addStretch(1)
         outer.addLayout(ai_row)
@@ -772,6 +781,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnYoloDetect.clicked.connect(lambda: self._run_yolo_current("detect"))
         self.btnYoloPose.clicked.connect(lambda: self._run_yolo_current("pose"))
         self.btnBatchPrelabel.clicked.connect(self._open_batch_dialog)
+        self.btnVlmReview.clicked.connect(self._open_vlm_review)
         self.editQuery.returnPressed.connect(self._open_locateanything_dialog)
         self.btnPrev.clicked.connect(lambda: self._step_frame(-1))
         self.btnNext.clicked.connect(lambda: self._step_frame(1))
@@ -1893,6 +1903,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnYoloPose.setEnabled(can_ai)
         self.btnRtmPose.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
+        self.btnVlmReview.setEnabled(can_ai)
         self.btnAddBox.setEnabled(can_ai)
         self.btnFirstData.setEnabled(can_ai)
         self.btnPrevData.setEnabled(can_ai)
@@ -2547,6 +2558,48 @@ class McrecReviewWindow(QMainWindow):
             self.editQuery.setText(query_text)
             QSettings("ZAJX", "MocapAnnotation").setValue("mcrec/locate_query", query_text)
         self._start_batch(options)
+
+    def _open_vlm_review(self) -> None:
+        if self._ai_busy or self.session is None or self.project is None:
+            return
+        if self._batch_job is not None and self._batch_job.is_active():
+            self.lblStatus.setText("批量预标注运行中，请完成或取消后再做 VLM 预审。")
+            return
+        if self._export_worker is not None and self._export_worker.isRunning():
+            self.lblStatus.setText("当前有导出任务在运行，请稍候。")
+            return
+        dialog = VlmReviewDialog(self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _apply_vlm_status(
+        self,
+        obs_id: str,
+        status: str,
+        verdict: str,
+        confidence: int,
+        model: str,
+    ) -> bool:
+        """Apply one VLM verdict to the overlay and keep the verdict as audit metadata."""
+        if self.project is None:
+            return False
+        try:
+            self.project.apply_status(obs_id, status)
+        except Exception:  # noqa: BLE001 - unknown id or invalid target stays pending
+            return False
+        entry = self.project.extras.get(obs_id)
+        if entry is None:
+            entry = self.project.items.get(obs_id)
+        if isinstance(entry, dict):
+            entry["vlm"] = {
+                "verdict": verdict,
+                "confidence": int(confidence),
+                "model": model,
+                "at": datetime.now().isoformat(timespec="seconds"),
+            }
+        return True
 
     def _ensure_batch_gpu_budget(self, options: dict) -> bool:
         active_fn = getattr(self.model_service, "active_provider", None)

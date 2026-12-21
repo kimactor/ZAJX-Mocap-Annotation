@@ -3843,5 +3843,257 @@ class ReviewWindowSmokeTests(unittest.TestCase):
             self.assertFalse(any(name.endswith(".zajx_mocap_annotation.json") for name, _, _ in os.walk(session_dir)))
 
 
+class _FakeVlmServer:
+    """Tiny OpenAI-compatible /v1/models + /v1/chat/completions stub on 127.0.0.1."""
+
+    def __init__(self, reply: str = "lantern 92", good_key: str = "sk-good"):
+        import http.server
+        import threading
+
+        self.reply = reply
+        self.good_key = good_key
+        self.requests: list[dict] = []
+        owner = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code: int, payload: dict) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _authorized(self) -> bool:
+                if owner.good_key and self.headers.get("Authorization") != "Bearer " + owner.good_key:
+                    self._send(401, {"error": {"message": "invalid api key"}})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._authorized():
+                    return
+                if self.path.rstrip("/").endswith("/v1/models"):
+                    self._send(200, {"object": "list", "data": [{"id": "fake-vlm", "object": "model"}]})
+                    return
+                self._send(404, {"error": {"message": "not found"}})
+
+            def do_POST(self):
+                if not self._authorized():
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                owner.requests.append(payload)
+                content = payload.get("messages", [{}])[0].get("content")
+                has_image = isinstance(content, list) and any(
+                    part.get("type") == "image_url"
+                    and str(part.get("image_url", {}).get("url", "")).startswith("data:image/jpeg;base64,")
+                    for part in content
+                )
+                if not has_image:
+                    self._send(400, {"error": {"message": "missing image"}})
+                    return
+                self._send(
+                    200,
+                    {"choices": [{"message": {"role": "assistant", "content": owner.reply}, "finish_reason": "stop"}]},
+                )
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}/v1"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class VlmClientTests(unittest.TestCase):
+    def test_parse_verdict_and_decide_action(self):
+        from zajx_mocap_annotation.mcrec.providers.vlm_client import decide_action, parse_verdict
+
+        cases = {
+            "lantern 85": ("lantern", 85),
+            "not_lantern 70": ("not_lantern", 70),
+            "verdict confidence\nlantern 72": ("lantern", 72),
+            "最终输出一行：not_lantern 60。": ("not_lantern", 60),
+            "uncertain": ("uncertain", -1),
+            "": ("uncertain", -1),
+            "随便什么": ("uncertain", -1),
+            "LANTERN 90": ("lantern", 90),
+        }
+        for text, expected in cases.items():
+            self.assertEqual(parse_verdict(text), expected, text)
+        self.assertEqual(decide_action("lantern", 85, 80, True, True), "confirmed")
+        self.assertEqual(decide_action("lantern", 79, 80, True, True), None)
+        self.assertEqual(decide_action("not_lantern", 80, 80, True, True), "rejected")
+        self.assertEqual(decide_action("not_lantern", 90, 80, True, False), None)
+        self.assertEqual(decide_action("lantern", 90, 80, False, True), None)
+        self.assertEqual(decide_action("uncertain", 99, 80, True, True), None)
+        self.assertEqual(decide_action("error", 100, 80, True, True), None)
+
+    def test_crop_box_data_url_produces_scaled_jpeg(self):
+        if not _qt_available():
+            self.skipTest("PySide6 not installed")
+        import base64
+
+        from PySide6.QtGui import QImage
+
+        from zajx_mocap_annotation.mcrec.providers.vlm_client import crop_box_data_url
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "img.png")
+            _write_blank_png(path, width=64, height=48)
+            url = crop_box_data_url(path, [10.0, 8.0, 40.0, 36.0])
+            self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+            raw = base64.b64decode(url.split(",", 1)[1])
+            self.assertTrue(raw.startswith(b"\xff\xd8"))
+            image = QImage()
+            self.assertTrue(image.loadFromData(raw, "JPEG"))
+            self.assertGreaterEqual(min(image.width(), image.height()), 384)
+            self.assertLessEqual(max(image.width(), image.height()), 896)
+
+    def test_connection_classify_and_worker_with_fake_server(self):
+        if not _qt_available():
+            self.skipTest("PySide6 not installed")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        from zajx_mocap_annotation.mcrec.providers import vlm_client
+        from zajx_mocap_annotation.mcrec.vlm_dialog import VlmReviewWorker
+
+        server = _FakeVlmServer(reply="lantern 92", good_key="sk-good")
+        try:
+            ok, message = vlm_client.test_connection(server.base_url, "fake-vlm", "sk-good", timeout=5)
+            self.assertTrue(ok, message)
+            self.assertIn("fake-vlm", message)
+            ok_model, message_model = vlm_client.test_connection(server.base_url, "missing", "sk-good", timeout=5)
+            self.assertFalse(ok_model)
+            self.assertIn("missing", message_model)
+            ok_key, message_key = vlm_client.test_connection(server.base_url, "fake-vlm", "wrong", timeout=5)
+            self.assertFalse(ok_key)
+            self.assertIn("401", message_key)
+            self.assertFalse(vlm_client.test_connection("", "m", "", timeout=1)[0])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                img = os.path.join(tmp, "frame.png")
+                _write_blank_png(img, width=64, height=48)
+                result = vlm_client.classify_box(server.base_url, "fake-vlm", "sk-good", img, [10.0, 8.0, 40.0, 36.0], timeout=5)
+                self.assertEqual(result["verdict"], "lantern")
+                self.assertEqual(result["confidence"], 92)
+                self.assertTrue(
+                    any(part.get("type") == "image_url" for part in server.requests[-1]["messages"][0]["content"])
+                )
+                decided = []
+                completed = []
+                worker = VlmReviewWorker(
+                    [
+                        {"id": "obj:0:0:3:0", "image_path": img, "bbox": [10.0, 8.0, 40.0, 36.0], "title": "object lantern #3"},
+                        {"id": "obj:0:0:4:0", "image_path": img, "bbox": [5.0, 5.0, 20.0, 20.0], "title": "object lantern #4"},
+                    ],
+                    server.base_url,
+                    "fake-vlm",
+                    "sk-good",
+                    5.0,
+                    2,
+                )
+                worker.decided.connect(lambda obs_id, verdict, conf: decided.append((obs_id, verdict, conf)))
+                worker.completed.connect(completed.append)
+                worker.run()
+                app.processEvents()
+                self.assertEqual(sorted(decided), [("obj:0:0:3:0", "lantern", 92), ("obj:0:0:4:0", "lantern", 92)])
+                self.assertEqual(len(completed), 1)
+                self.assertEqual(completed[0]["lantern"], 2)
+                self.assertEqual(completed[0]["total"], 2)
+                self.assertFalse(completed[0]["cancelled"])
+        finally:
+            server.close()
+
+
+@unittest.skipUnless(_qt_available(), "PySide6 not installed in this interpreter")
+class VlmDialogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_collect_pending_objects_dialog_and_apply_metadata(self):
+        from zajx_mocap_annotation.mcrec.vlm_dialog import VlmReviewDialog, collect_pending_objects
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            window = McrecReviewWindow(
+                session_dir=session_dir,
+                project_path=os.path.join(tmp, "overlay.zajx_mocap_annotation.json"),
+            )
+            window.show()
+            self.app.processEvents()
+            try:
+                pending = collect_pending_objects(window.session, window.project)
+                self.assertEqual([entry["id"] for entry in pending], ["obj:0:0:3:0"])
+                self.assertEqual(pending[0]["image_path"], window.session.image_path(0, 0))
+                self.assertEqual(len(collect_pending_objects(window.session, window.project, 0, 0)), 1)
+                self.assertEqual(collect_pending_objects(window.session, window.project, 1, 0), [])
+                dialog = VlmReviewDialog(window)
+                try:
+                    self.assertIn("1 个", dialog.radio_all.text())
+                    self.assertTrue(dialog.chk_confirm.isChecked())
+                    self.assertTrue(dialog.chk_reject.isChecked())
+                    self.assertEqual(dialog.spin_threshold.value(), 80)
+                    self.assertTrue(dialog.btn_start.isEnabled())
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+                self.assertTrue(window._apply_vlm_status("obj:0:0:3:0", STATUS_CONFIRMED, "lantern", 88, "fake-vlm"))
+                entry = window.project.items["obj:0:0:3:0"]
+                self.assertEqual(entry["status"], STATUS_CONFIRMED)
+                self.assertEqual(entry["vlm"]["verdict"], "lantern")
+                self.assertEqual(entry["vlm"]["confidence"], 88)
+                self.assertEqual(entry["vlm"]["model"], "fake-vlm")
+                self.assertEqual(collect_pending_objects(window.session, window.project), [])
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_model_config_dialog_vlm_test_connection_button(self):
+        from zajx_mocap_annotation.mcrec.providers.model_config import ModelSettings
+        from zajx_mocap_annotation.mcrec.runtime_dialog import ModelConfigDialog
+        from zajx_mocap_annotation.mcrec.runtime_manager import RuntimeManager
+
+        server = _FakeVlmServer(reply="lantern 90", good_key="sk-good")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                manager = RuntimeManager(data_dir=os.path.join(tmp, "data"), revision="master")
+                settings = ModelSettings(sapiens2_checkpoint="", locateanything_model_dir="", vlm_api_key="sk-good")
+                dialog = ModelConfigDialog(manager, settings)
+                try:
+                    self.assertEqual(dialog.lbl_vlm_test.text(), "")
+                    dialog.edit_vlm_base_url.setText(server.base_url)
+                    dialog.edit_vlm_model.setText("fake-vlm")
+                    dialog._on_vlm_test_clicked()
+                    worker = dialog._vlm_test_worker
+                    self.assertIsNotNone(worker)
+                    self.assertTrue(worker.wait(5000))
+                    self.app.processEvents()
+                    self.app.processEvents()
+                    self.assertIn("连接成功", dialog.lbl_vlm_test.text())
+                    self.assertTrue(dialog.btn_vlm_test.isEnabled())
+                finally:
+                    dialog.close()
+                    dialog.deleteLater()
+                    self.app.processEvents()
+        finally:
+            server.close()
+
+
 if __name__ == "__main__":
     unittest.main()
