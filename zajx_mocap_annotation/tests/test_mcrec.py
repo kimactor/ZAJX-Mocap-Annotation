@@ -4498,5 +4498,149 @@ class TrainDialogWidgetTests(unittest.TestCase):
                     qs.setValue(key, value)
 
 
+class SimilarBoxTests(unittest.TestCase):
+    def test_boxes_similar(self):
+        from zajx_mocap_annotation.mcrec.similar_boxes import boxes_similar
+
+        ref = [6.0, 8.0, 22.0, 26.0]
+        self.assertTrue(boxes_similar(ref, list(ref), 640, 512))
+        self.assertTrue(boxes_similar(ref, [7.0, 9.0, 23.0, 27.0], 640, 512))
+        self.assertTrue(boxes_similar(ref, [5.0, 7.0, 21.0, 25.0], 640, 512))
+        self.assertFalse(boxes_similar(ref, [40.0, 30.0, 56.0, 48.0], 640, 512))
+        self.assertFalse(boxes_similar(ref, [6.0, 8.0, 50.0, 62.0], 640, 512))
+        self.assertFalse(boxes_similar(ref, [6.0, 8.0, 0.0, 0.0], 640, 512))
+        self.assertFalse(boxes_similar(None, ref, 640, 512))
+
+    def test_find_similar_objects_status_partition(self):
+        from zajx_mocap_annotation.mcrec.similar_boxes import find_similar_objects
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            obj1 = {
+                "camera_count": 2,
+                "detected_camera_count": 2,
+                "detected_object_count": 3,
+                "frame_id": 1,
+                "object_status": "detected",
+                "objects_2d": [
+                    {
+                        "cam_id": 0,
+                        "detections": [
+                            dict(_object_detection(track_id=10, label=0, confidence=0.6), aabb=[7.0, 9.0, 23.0, 27.0]),
+                            dict(_object_detection(track_id=11, label=0, confidence=0.5), aabb=[40.0, 30.0, 56.0, 48.0]),
+                        ],
+                    },
+                    {
+                        "cam_id": 1,
+                        "detections": [
+                            dict(_object_detection(track_id=12, label=0, confidence=0.6), aabb=[6.0, 8.0, 22.0, 26.0]),
+                        ],
+                    },
+                ],
+                "objects_3d": [],
+            }
+            _dump(os.path.join(session_dir, "object", "frame_000001.json"), obj1)
+            obj2_path = os.path.join(session_dir, "object", "frame_000002.json")
+            with open(obj2_path, encoding="utf-8") as f:
+                obj2 = json.load(f)
+            for group in obj2["objects_2d"]:
+                if group["cam_id"] == 0:
+                    group["detections"].append(dict(_object_detection(track_id=13, label=0, confidence=0.6), aabb=[6.0, 8.0, 22.0, 26.0]))
+            _dump(obj2_path, obj2)
+
+            session = MCRecSession(session_dir)
+            project = OverlayProject(os.path.join(tmp, "overlay.zajx_mocap_annotation.json"))
+            project.apply_status("obj:0:0:3:0", STATUS_CONFIRMED)
+            project.apply_status("obj:1:0:10:0", STATUS_REJECTED)
+            matches = find_similar_objects(session, project, 0, [6.0, 8.0, 22.0, 26.0])
+            got = {(m["id"], m["status"]) for m in matches}
+            self.assertEqual(
+                got,
+                {
+                    ("obj:0:0:3:0", STATUS_CONFIRMED),
+                    ("obj:1:0:10:0", STATUS_REJECTED),
+                    ("obj:2:0:13:0", STATUS_PENDING),
+                },
+            )
+            self.assertFalse(any(m["id"] in ("obj:1:0:11:0", "obj:1:1:12:0") for m in matches))
+            pending_only = find_similar_objects(session, project, 0, [6.0, 8.0, 22.0, 26.0], statuses=(STATUS_PENDING,))
+            self.assertEqual([m["id"] for m in pending_only], ["obj:2:0:13:0"])
+
+
+@unittest.skipUnless(_qt_available(), "PySide6 not installed in this interpreter")
+class BulkRejectSimilarTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_batch_reject_button_and_auto_suggest(self):
+        from unittest import mock as umock
+
+        from PySide6.QtWidgets import QMessageBox
+
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            window = McrecReviewWindow(
+                session_dir=session_dir,
+                project_path=os.path.join(tmp, "overlay.zajx_mocap_annotation.json"),
+            )
+            window.show()
+            self.app.processEvents()
+            try:
+                extra_ids = []
+                for frame in (0, 1, 2, 2):
+                    extra_ids.append(
+                        window.project.add_extra(
+                            KIND_OBJECT, frame, 0, [6.0, 8.0, 22.0, 26.0],
+                            label=0, label_name="lantern", source="manual",
+                        )
+                    )
+                confirmed_extra = window.project.add_extra(
+                    KIND_OBJECT, 1, 0, [6.0, 8.0, 22.0, 26.0],
+                    label=0, label_name="lantern", source="manual",
+                )
+                window.project.apply_status(confirmed_extra, STATUS_CONFIRMED)
+                window._reload_view(keep_selection=True)
+                window._select_item("obj:0:0:3:0")
+                self.assertTrue(window.btnRejectSimilar.isEnabled())
+                count = window._batch_reject_similar_to(window._item_by_id("obj:0:0:3:0"), interactive=False)
+                self.assertEqual(count, 5)  # source object + 4 pending extras
+                self.assertEqual(window.project.get_status("obj:0:0:3:0"), STATUS_REJECTED)
+                for extra_id in extra_ids:
+                    self.assertEqual(window.project.get_status(extra_id), STATUS_REJECTED)
+                self.assertEqual(window.project.get_status(confirmed_extra), STATUS_CONFIRMED)
+                self.assertEqual(window._undo_stack[-1]["label"], "批量弃用同位置误检")
+                window._undo()
+                self.assertEqual(window.project.get_status("obj:0:0:3:0"), STATUS_PENDING)
+                for extra_id in extra_ids:
+                    self.assertEqual(window.project.get_status(extra_id), STATUS_PENDING)
+
+                # First manual reject at the spot does not prompt (no previous rejects).
+                with umock.patch.object(QMessageBox, "question", return_value=QMessageBox.No) as ask:
+                    window._select_item(extra_ids[0])
+                    window._set_selected_status(STATUS_REJECTED, advance=False)
+                self.assertFalse(ask.called)
+                self.assertEqual(window.project.get_status(extra_ids[0]), STATUS_REJECTED)
+
+                # Second manual reject at the same spot triggers the batch suggestion.
+                window._select_item("obj:0:0:3:0")
+                with umock.patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as ask:
+                    window._set_selected_status(STATUS_REJECTED, advance=False)
+                self.assertTrue(ask.called)
+                for extra_id in extra_ids[1:]:
+                    self.assertEqual(window.project.get_status(extra_id), STATUS_REJECTED)
+                self.assertEqual(window.project.get_status(confirmed_extra), STATUS_CONFIRMED)
+                self.assertIn("批量弃用", window.lblStatus.text())
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

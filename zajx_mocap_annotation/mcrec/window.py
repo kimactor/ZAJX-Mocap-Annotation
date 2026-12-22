@@ -63,6 +63,7 @@ from .navigation import (
     frame_has_raw_data,
 )
 from .gpu import check_vram_before_load, check_vram_for_providers
+from .similar_boxes import find_similar_objects
 from .locate_dialog import LocateAnythingDialog, parse_query_categories
 from .providers.vlm_client import decide_action
 from .vlm_dialog import VlmReviewDialog, VlmReviewWorker
@@ -640,6 +641,16 @@ class McrecReviewWindow(QMainWindow):
         edit_row.addWidget(self.btnEditClass)
         panel_layout.addLayout(edit_row)
 
+        self.btnRejectSimilar = QPushButton("批量弃用同位置误检…")
+        self.btnRejectSimilar.setToolTip(
+            "以当前选中的物体框的位置/大小为准，在【同一相机】所有帧中查找位置、大小相似的物体框：\n"
+            "只把其中【待确认】的框全部标记为弃用（已确认/已弃用的不会被修改）；\n"
+            "点击后先弹窗显示匹配数量与示例帧号，确认后执行，整批一步 Ctrl+Z 可撤销。\n"
+            "用于反复出现在固定背景位置的误检（灯光/光晕/支架等）。"
+        )
+        self.btnRejectSimilar.setEnabled(False)
+        panel_layout.addWidget(self.btnRejectSimilar)
+
         self.lblDetail = QLabel("未选中目标。")
         self.lblDetail.setWordWrap(True)
         self.lblDetail.setStyleSheet("color: #cbd5e1; font-size: 12px;")
@@ -840,6 +851,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnReset.clicked.connect(lambda: self._set_selected_status(STATUS_PENDING, advance=False))
         self.btnRevert.clicked.connect(self._revert_selected)
         self.btnConfirmAll.clicked.connect(self._confirm_all_in_camera)
+        self.btnRejectSimilar.clicked.connect(self._on_batch_reject_similar)
         self.btnPlaceJoint.clicked.connect(self._on_place_joint_clicked)
         self.chkContinuous.toggled.connect(self._on_continuous_toggled)
 
@@ -1427,6 +1439,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnRevert.setText("恢复原始")
             self.btnRevert.setEnabled(False)
             self.btnEditClass.setEnabled(False)
+            self.btnRejectSimilar.setEnabled(False)
             self.btnDelete.setEnabled(False)
             return
 
@@ -1466,6 +1479,7 @@ class McrecReviewWindow(QMainWindow):
             self.btnRevert.setEnabled(bool(has_overlay))
         self.btnDelete.setEnabled(bool(item is not None and item.is_extra and not self._ai_busy and not self._export_active))
         self.btnEditClass.setEnabled(item.kind == KIND_OBJECT and not self._ai_busy and not self._export_active)
+        self.btnRejectSimilar.setEnabled(item.kind == KIND_OBJECT and not self._ai_busy and not self._export_active)
         self._refresh_joint_controls(item)
 
     def _joint_slot_count(self, item: ReviewItem) -> int:
@@ -1868,6 +1882,11 @@ class McrecReviewWindow(QMainWindow):
             self._reload_view(keep_selection=True, select_id=obs_id)
             self.lblStatus.setText(f"已重置为待确认: {item.title}")
             return
+        batch_note = ""
+        if status == STATUS_REJECTED and item.kind == KIND_OBJECT:
+            batch_count = self._maybe_suggest_similar_after_reject(item)
+            if batch_count:
+                batch_note = f"；已批量弃用同位置相似误检 {batch_count} 个"
 
         # Move to the next pending item in this camera/frame after a review decision.
         self._reload_view(keep_selection=True, select_id=obs_id)
@@ -1878,13 +1897,112 @@ class McrecReviewWindow(QMainWindow):
             next_id = pending[0] if pending else None
         if next_id is not None:
             self._select_item(next_id)
-            self.lblStatus.setText(f"已标记为{label}: {item.title}；下一项: {self._item_by_id(next_id).title}")
+            self.lblStatus.setText(f"已标记为{label}: {item.title}{batch_note}；下一项: {self._item_by_id(next_id).title}")
             return
         if advance and self._continuous_enabled():
-            self._advance_to_next_pending_view(f"已标记为{label}: {item.title}；")
+            self._advance_to_next_pending_view(f"已标记为{label}: {item.title}{batch_note}；")
             return
         self._select_item(obs_id)
-        self.lblStatus.setText(f"已标记为{label}: {item.title}；本相机当前帧已无待确认项")
+        self.lblStatus.setText(f"已标记为{label}: {item.title}{batch_note}；本相机当前帧已无待确认项")
+
+    # ---------- bulk reject same-position false positives ----------
+    def _similar_matches_for(self, ref_item) -> tuple[list[dict], list[dict], list[dict]]:
+        """Return (pending, confirmed, rejected) object boxes similar to ref_item in the current camera."""
+        if self.session is None or self.project is None or self.cam_id is None:
+            return [], [], []
+        matches = find_similar_objects(
+            self.session, self.project, int(self.cam_id), list(ref_item.bbox)
+        )
+        pending = [m for m in matches if m["status"] == STATUS_PENDING]
+        confirmed = [m for m in matches if m["status"] == STATUS_CONFIRMED]
+        rejected = [m for m in matches if m["status"] == STATUS_REJECTED]
+        return pending, confirmed, rejected
+
+    def _preview_similar_reject_text(self, ref_item, pending: list[dict], confirmed: list[dict], rejected: list[dict]) -> str:
+        b = [float(v) for v in ref_item.bbox[:4]]
+        frames = sorted({m["frame_index"] for m in pending})
+        sample_frames = ", ".join(str(x) for x in frames[:10]) + (" …" if len(frames) > 10 else "")
+        return "\n".join(
+            [
+                f"参考框：{ref_item.title}（cam {self.cam_id}）",
+                f"位置：({min(b[0], b[2]):.0f}, {min(b[1], b[3]):.0f}) – ({max(b[0], b[2]):.0f}, {max(b[1], b[3]):.0f})，"
+                f"大小 {abs(b[2] - b[0]):.0f}×{abs(b[3] - b[1]):.0f} 像素",
+                f"同相机、同位置相似的待确认框：{len(pending)} 个，跨 {len(frames)} 帧（示例帧号：{sample_frames or '无'}）",
+                f"相似但不会被修改：已确认 {len(confirmed)} 个；已弃用 {len(rejected)} 个",
+                "",
+                "是否将上述待确认相似框全部标记为「已弃用」？（整批一步 Ctrl+Z 可撤销）",
+            ]
+        )
+
+    def _batch_reject_items(self, ids: list[str]) -> int:
+        if self.project is None or not ids:
+            return 0
+        snapshot = self._snapshot_project()
+        changed = 0
+        for obs_id in ids:
+            if self.project.get_status(obs_id) == STATUS_PENDING:
+                self.project.apply_status(obs_id, STATUS_REJECTED)
+                changed += 1
+        if changed:
+            self._commit_undo(snapshot, "批量弃用同位置误检")
+            self._save_project()
+        return changed
+
+    def _batch_reject_similar_to(self, ref_item, interactive: bool = True) -> int:
+        if self.project is None or self.session is None or self.cam_id is None:
+            return 0
+        pending, confirmed, rejected = self._similar_matches_for(ref_item)
+        if not pending:
+            if interactive:
+                QMessageBox.information(
+                    self,
+                    "批量弃用同位置误检",
+                    f"没有找到待确认的同位置相似框。\n（已确认 {len(confirmed)} 个、已弃用 {len(rejected)} 个相似框不会被修改）",
+                )
+            return 0
+        if interactive:
+            reply = QMessageBox.question(
+                self,
+                "批量弃用同位置误检",
+                self._preview_similar_reject_text(ref_item, pending, confirmed, rejected),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return 0
+        changed = self._batch_reject_items([m["id"] for m in pending])
+        if changed:
+            self._reload_view(keep_selection=True)
+            self.lblStatus.setText(
+                f"已批量弃用 {changed} 个同位置相似误检（cam {self.cam_id}）；已确认相似框未改动，Ctrl+Z 可撤销"
+            )
+        return changed
+
+    def _on_batch_reject_similar(self) -> None:
+        item = self._item_by_id(self.selected_id)
+        if item is None or item.kind != KIND_OBJECT or self.project is None:
+            self.lblStatus.setText("请先选中一个物体框，再批量弃用同位置相似误检")
+            return
+        self._batch_reject_similar_to(item, interactive=True)
+
+    def _maybe_suggest_similar_after_reject(self, ref_item) -> int:
+        """After a manual object reject, offer to reject the remaining similar pending boxes."""
+        if self.project is None or self.session is None or ref_item.kind != KIND_OBJECT:
+            return 0
+        pending, confirmed, rejected = self._similar_matches_for(ref_item)
+        if len(rejected) < 2 or len(pending) < 3:
+            return 0
+        reply = QMessageBox.question(
+            self,
+            "批量弃用同位置误检",
+            f"检测到同一位置的重复误检（cam {self.cam_id}）：该位置已有 {len(rejected)} 个相似框被弃用。\n\n"
+            + self._preview_similar_reject_text(ref_item, pending, confirmed, rejected),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return 0
+        return self._batch_reject_items([m["id"] for m in pending])
 
     def _confirm_all_in_camera(self, skip_dialog: bool = False) -> None:
         if self.project is None:
@@ -1969,6 +2087,7 @@ class McrecReviewWindow(QMainWindow):
         self.btnNextData.setEnabled(can_ai)
         item = self._item_by_id(self.selected_id)
         self.btnEditClass.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
+        self.btnRejectSimilar.setEnabled(bool(can_ai and item is not None and item.kind == KIND_OBJECT))
         for button in self._tool_buttons.values():
             button.setEnabled(can_ai)
         if not can_ai and self.canvas.is_drawing_box():
