@@ -18,7 +18,7 @@ import tempfile
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -132,7 +132,15 @@ def build_train_command(python_exe: str, worker_script: str, params: dict) -> li
 
 
 class TrainYoloDialog(QDialog):
-    """GUI wrapper around providers/yolo_train_worker.py (external ultralytics env)."""
+    """GUI wrapper around providers/yolo_train_worker.py (external ultralytics env).
+
+    The dialog is persistent and non-modal: closing only hides it and a running
+    training QProcess keeps going in the background (reopen from the main
+    window's 训练 YOLO button to view progress/log or stop).
+    """
+
+    progressChanged = Signal(int, int)
+    stateChanged = Signal(bool, str)
 
     def __init__(self, window, parent=None):
         super().__init__(parent or window)
@@ -154,7 +162,8 @@ class TrainYoloDialog(QDialog):
 
         intro = QLabel(
             "在独立进程中用外部训练环境微调 YOLO 检测模型（默认沿用 v3 微调超参：lr0/lrf 0.001、patience 20、aug、close_mosaic 10）。\n"
-            "初始权重填要基于的 .pt（如 detect_v3_field\\weights\\best.pt）；训练输出到 <输出目录>/<训练名称>。"
+            "初始权重填要基于的 .pt（如 detect_v3_field\\weights\\best.pt）；训练输出到 <输出目录>/<训练名称>。\n"
+            "训练在后台运行：关闭本窗口不会中断，主界面「训练 YOLO…」按钮显示 epoch 进度，可随时重新打开查看日志或停止。"
         )
         intro.setWordWrap(True)
         root.addWidget(intro)
@@ -240,7 +249,8 @@ class TrainYoloDialog(QDialog):
         self.btn_apply.setToolTip("把训练产出的 best.pt 写为当前 YOLO 检测本地权重并保存配置")
         self.btn_apply.clicked.connect(self._on_apply_best)
         self.btn_close = QPushButton("关闭")
-        self.btn_close.clicked.connect(self.accept)
+        self.btn_close.setToolTip("关闭窗口不会中断训练，训练继续在后台运行")
+        self.btn_close.clicked.connect(self.hide)
         btn_row.addWidget(self.btn_start)
         btn_row.addWidget(self.btn_stop)
         btn_row.addWidget(self.btn_apply)
@@ -347,8 +357,7 @@ class TrainYoloDialog(QDialog):
             widget.setEnabled(not running)
         self.btn_start.setEnabled(not running)
         self.btn_stop.setEnabled(running)
-        self.btn_close.setEnabled(not running)
-        self.window._set_ai_busy(running)
+        self.btn_close.setEnabled(True)
 
     def _append_log(self, line: str) -> None:
         self.log.appendPlainText(line)
@@ -434,6 +443,7 @@ class TrainYoloDialog(QDialog):
         self.progress.setValue(0)
         self.lbl_status.setText("训练启动中…")
         self._set_running(True)
+        self.stateChanged.emit(True, "")
         process = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")
@@ -501,6 +511,7 @@ class TrainYoloDialog(QDialog):
                 f"训练中：epoch {epoch}/{total} · mAP50 {fmt(data.get('map50'))} · "
                 f"mAP50-95 {fmt(data.get('map50_95'))} · P {fmt(data.get('precision'))} · R {fmt(data.get('recall'))}"
             )
+            self.progressChanged.emit(epoch, total)
             return
         if line.startswith("__TRAIN_DONE__"):
             try:
@@ -529,6 +540,7 @@ class TrainYoloDialog(QDialog):
             self.lbl_status.setText("训练进程启动失败：请检查训练环境 Python 路径是否可执行")
             self._append_log("[错误] 训练进程启动失败（FailedToStart）")
             self._process = None
+            self.stateChanged.emit(False, self.lbl_status.text())
 
     def _on_finished(self, exit_code: int, exit_status) -> None:
         self._flush_buffers()
@@ -560,6 +572,7 @@ class TrainYoloDialog(QDialog):
             reason = str(payload.get("error") or self._fail_message or "").strip()
             self.lbl_status.setText("训练未成功：" + (reason or f"exit code {exit_code}"))
             self._append_log("[失败] " + (reason or f"exit code {exit_code}"))
+        self.stateChanged.emit(False, self.lbl_status.text().replace("\n", " "))
 
     def _on_apply_best(self) -> None:
         if not self._best_path or not os.path.isfile(self._best_path):
@@ -569,22 +582,30 @@ class TrainYoloDialog(QDialog):
         self.lbl_status.setText(f"已设为当前 YOLO 检测本地权重：{self._best_path}")
         self.btn_apply.setEnabled(False)
 
-    # ---------- closing ----------
-    def _block_close_if_running(self) -> bool:
-        if self._process is not None and self._process.state() != QProcess.NotRunning:
-            QMessageBox.information(
-                self, "训练进行中", "训练仍在进行，请先点击「停止训练」，等待训练进程结束后再关闭。"
-            )
-            return True
-        return False
+    # ---------- background lifecycle / closing ----------
+    def is_running(self) -> bool:
+        process = self._process
+        return bool(process is not None and process.state() != QProcess.NotRunning)
+
+    def stop_for_close(self) -> None:
+        """Kill the training process tree when the main window exits."""
+        process = self._process
+        if process is not None and process.state() != QProcess.NotRunning:
+            pid = int(process.processId() or 0)
+            if pid > 0 and os.name == "nt":
+                try:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=20)
+                except Exception:  # noqa: BLE001 - best effort on exit
+                    process.kill()
+            else:
+                process.kill()
+            process.waitForFinished(5000)
+        self._process = None
 
     def reject(self) -> None:
-        if self._block_close_if_running():
-            return
-        super().reject()
+        # Closing the dialog only hides it; a running training keeps going in the background.
+        self.hide()
 
     def closeEvent(self, event) -> None:
-        if self._block_close_if_running():
-            event.ignore()
-            return
-        super().closeEvent(event)
+        event.ignore()
+        self.hide()

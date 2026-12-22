@@ -14,9 +14,10 @@ import shutil
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QSettings, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -63,7 +64,8 @@ from .navigation import (
 )
 from .gpu import check_vram_before_load, check_vram_for_providers
 from .locate_dialog import LocateAnythingDialog, parse_query_categories
-from .vlm_dialog import VlmReviewDialog
+from .providers.vlm_client import decide_action
+from .vlm_dialog import VlmReviewDialog, VlmReviewWorker
 from .train_dialog import TrainYoloDialog
 from .prelabel import (
     apply_locateanything_result,
@@ -250,6 +252,15 @@ class McrecReviewWindow(QMainWindow):
         self._history_limit = 50
         self._batch_undo_snapshot: Optional[dict] = None
         self._tool_buttons: dict[str, QPushButton] = {}
+        self._vlm_worker: Optional[VlmReviewWorker] = None
+        self._vlm_job: Optional[dict] = None
+        self._vlm_undo_snapshot: Optional[dict] = None
+        self._vlm_dialog: Optional[VlmReviewDialog] = None
+        self._vlm_view_dirty = False
+        self._vlm_refresh_timer = QTimer(self)
+        self._vlm_refresh_timer.setSingleShot(True)
+        self._vlm_refresh_timer.timeout.connect(self._on_vlm_refresh_timer)
+        self._train_dialog: Optional[TrainYoloDialog] = None
 
         self.setWindowTitle("ZAJX Mocap Annotation 动捕标注平台")
         icon = app_icon()
@@ -875,6 +886,9 @@ class McrecReviewWindow(QMainWindow):
         if self._batch_job is not None and self._batch_job.is_active():
             QMessageBox.information(self, "正在批量预标注", "请先取消或等待当前批量预标注完成。")
             return False
+        if self._vlm_running():
+            QMessageBox.information(self, "VLM 预审进行中", "请先取消或等待当前 VLM 预审结束后再切换会话。")
+            return False
         if self._export_worker is not None and self._export_worker.isRunning():
             QMessageBox.information(self, "正在导出", "请等待当前导出任务完成后再切换会话。")
             return False
@@ -893,6 +907,11 @@ class McrecReviewWindow(QMainWindow):
 
         self.session = session
         self.project = project
+        self._vlm_job = None
+        self._vlm_undo_snapshot = None
+        self._vlm_view_dirty = False
+        if self._vlm_dialog is not None:
+            self._vlm_dialog.close()
         self.schemas = load_schemas()
         if not self.schemas:
             QMessageBox.critical(self, "缺少骨架定义", "未找到可用骨架定义，请检查 zajx_mocap_annotation/config/skeletons。")
@@ -940,6 +959,7 @@ class McrecReviewWindow(QMainWindow):
         self._batch_undo_snapshot = None
         self._update_history_buttons()
         self.canvas.reset_view()
+        self._update_vlm_button()
         if self._continuous_enabled():
             self._start_continuous_review(fresh=not frame_valid)
         return True
@@ -1625,7 +1645,7 @@ class McrecReviewWindow(QMainWindow):
             return None
         return copy.deepcopy(self.project.data)
 
-    def _commit_undo(self, snapshot: Optional[dict], label: str = "编辑") -> None:
+    def _push_undo(self, snapshot: Optional[dict], label: str) -> None:
         if snapshot is None or self.project is None:
             return
         self._undo_stack.append({"label": label, "data": snapshot})
@@ -1633,6 +1653,25 @@ class McrecReviewWindow(QMainWindow):
             del self._undo_stack[: len(self._undo_stack) - self._history_limit]
         self._redo_stack.clear()
         self._update_history_buttons()
+
+    def _ensure_vlm_undo_open(self) -> None:
+        if self._vlm_undo_snapshot is None and self.project is not None:
+            self._vlm_undo_snapshot = self._snapshot_project()
+
+    def _flush_vlm_undo(self) -> None:
+        snapshot = self._vlm_undo_snapshot
+        self._vlm_undo_snapshot = None
+        if snapshot is None or self.project is None:
+            return
+        if snapshot.get("revision") != self.project.data.get("revision"):
+            self._push_undo(snapshot, "VLM 预审")
+
+    def _commit_undo(self, snapshot: Optional[dict], label: str = "编辑") -> None:
+        if snapshot is None or self.project is None:
+            return
+        # Preserve ordering when manual edits interleave with a background VLM review.
+        self._flush_vlm_undo()
+        self._push_undo(snapshot, label)
 
     def _update_history_buttons(self) -> None:
         if hasattr(self, "btnUndo"):
@@ -1665,6 +1704,7 @@ class McrecReviewWindow(QMainWindow):
         if self._history_busy():
             self.lblStatus.setText("任务运行中，暂不能撤销")
             return
+        self._flush_vlm_undo()
         if not self._undo_stack:
             self.lblStatus.setText("没有可撤销的操作")
             return
@@ -1679,6 +1719,7 @@ class McrecReviewWindow(QMainWindow):
         if self._history_busy():
             self.lblStatus.setText("任务运行中，暂不能重做")
             return
+        self._flush_vlm_undo()
         if not self._redo_stack:
             self.lblStatus.setText("没有可重做的操作")
             return
@@ -1814,6 +1855,11 @@ class McrecReviewWindow(QMainWindow):
         if item.status == status and status != STATUS_PENDING:
             return
         obs_id = item.id
+        if status != STATUS_PENDING and self.project.get_status(obs_id) != item.status:
+            # Background task (e.g. VLM pre-review) changed this item after the view was loaded.
+            self._reload_view(keep_selection=True, select_id=obs_id)
+            self.lblStatus.setText("该目标状态已被后台任务更新，已刷新视图，请核对后再操作")
+            return
         snapshot = self._snapshot_project()
         self.project.apply_status(obs_id, status)
         self._commit_undo(snapshot, f"标记为{STATUS_LABELS.get(status, status)}")
@@ -1913,8 +1959,10 @@ class McrecReviewWindow(QMainWindow):
         self.btnYoloPose.setEnabled(can_ai)
         self.btnRtmPose.setEnabled(can_ai)
         self.btnBatchPrelabel.setEnabled(can_ai)
-        self.btnVlmReview.setEnabled(can_ai)
-        self.btnTrainYolo.setEnabled(can_ai)
+        self.btnVlmReview.setEnabled(
+            bool(has_session and not export_running and ((not self._ai_busy) or self._vlm_running()))
+        )
+        self.btnTrainYolo.setEnabled(bool(can_ai or self._train_dialog is not None))
         self.btnAddBox.setEnabled(can_ai)
         self.btnFirstData.setEnabled(can_ai)
         self.btnPrevData.setEnabled(can_ai)
@@ -2571,31 +2619,272 @@ class McrecReviewWindow(QMainWindow):
         self._start_batch(options)
 
     def _open_vlm_review(self) -> None:
-        if self._ai_busy or self.session is None or self.project is None:
+        if self._vlm_dialog is not None:
+            self._vlm_dialog.show()
+            self._vlm_dialog.raise_()
+            self._vlm_dialog.activateWindow()
             return
-        if self._batch_job is not None and self._batch_job.is_active():
-            self.lblStatus.setText("批量预标注运行中，请完成或取消后再做 VLM 预审。")
+        if self.session is None or self.project is None:
             return
-        if self._export_worker is not None and self._export_worker.isRunning():
-            self.lblStatus.setText("当前有导出任务在运行，请稍候。")
-            return
+        if not self._vlm_running():
+            if self._ai_busy:
+                return
+            if self._batch_job is not None and self._batch_job.is_active():
+                self.lblStatus.setText("批量预标注运行中，请完成或取消后再做 VLM 预审。")
+                return
+            if self._export_worker is not None and self._export_worker.isRunning():
+                self.lblStatus.setText("当前有导出任务在运行，请稍候。")
+                return
         dialog = VlmReviewDialog(self)
-        try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+        self._vlm_dialog = dialog
+        dialog.finished.connect(lambda _code, d=dialog: self._on_vlm_dialog_closed(d))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_vlm_dialog_closed(self, dialog: VlmReviewDialog) -> None:
+        if self._vlm_dialog is dialog:
+            self._vlm_dialog = None
+        dialog.deleteLater()
 
     def _open_train_dialog(self) -> None:
+        if self._train_dialog is not None:
+            self._train_dialog.show()
+            self._train_dialog.raise_()
+            self._train_dialog.activateWindow()
+            return
         if self._ai_busy or self._export_active or (self._export_worker is not None and self._export_worker.isRunning()):
             return
         if self._batch_job is not None and self._batch_job.is_active():
             self.lblStatus.setText("批量预标注运行中，请完成或取消后再训练。")
             return
         dialog = TrainYoloDialog(self)
+        dialog.progressChanged.connect(self._on_train_progress)
+        dialog.stateChanged.connect(self._on_train_state)
+        self._train_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_train_progress(self, epoch: int, total: int) -> None:
+        if hasattr(self, "btnTrainYolo"):
+            self.btnTrainYolo.setText(f"训练 YOLO {int(epoch)}/{int(total)}…")
+
+    def _on_train_state(self, running: bool, text: str) -> None:
+        if hasattr(self, "btnTrainYolo"):
+            if running:
+                self.btnTrainYolo.setText("训练 YOLO 中…")
+            else:
+                self.btnTrainYolo.setText("训练 YOLO…")
+        if not running and text:
+            self.lblStatus.setText(text)
+        self._refresh_action_buttons()
+
+    # ---------- background VLM pre-review job ----------
+    def _vlm_running(self) -> bool:
+        worker = self._vlm_worker
+        return bool(worker is not None and worker.isRunning())
+
+    def start_vlm_review(self, options: dict, items: list[dict]) -> bool:
+        if self._vlm_running() or self.session is None or self.project is None or not items:
+            return False
+        settings = self.model_settings
+        model = str(getattr(settings, "vlm_model", "") or "").strip()
+        self._vlm_job = {
+            "active": True,
+            "threshold": int(options.get("threshold", 80)),
+            "auto_confirm": bool(options.get("auto_confirm", True)),
+            "auto_reject": bool(options.get("auto_reject", True)),
+            "model": model,
+            "total": len(items),
+            "done": 0,
+            "counts": {"confirmed": 0, "rejected": 0, "kept": 0, "errors": 0},
+            "last_label": "",
+            "pending_save": 0,
+            "cancelling": False,
+            "summary": "",
+        }
+        self._vlm_undo_snapshot = None
+        worker = VlmReviewWorker(
+            items,
+            str(getattr(settings, "vlm_base_url", "") or "").strip(),
+            model,
+            str(getattr(settings, "vlm_api_key", "") or ""),
+            float(getattr(settings, "vlm_timeout", 60.0) or 60.0),
+            int(getattr(settings, "vlm_concurrency", 1) or 1),
+            parent=self,
+        )
+        worker.progress.connect(self._on_vlm_progress)
+        worker.decided.connect(self._on_vlm_decided)
+        worker.completed.connect(self._on_vlm_completed)
+        worker.failed.connect(self._on_vlm_failed)
+        worker.finished.connect(lambda w=worker: self._on_vlm_worker_finished(w))
+        self._vlm_worker = worker
+        self._update_vlm_button()
+        self._refresh_action_buttons()
+        worker.start()
+        return True
+
+    def cancel_vlm_review(self) -> None:
+        worker = self._vlm_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            if self._vlm_job is not None:
+                self._vlm_job["cancelling"] = True
+            self._refresh_vlm_dialog()
+
+    def _refresh_vlm_dialog(self) -> None:
+        dialog = self._vlm_dialog
+        if dialog is not None and dialog.isVisible():
+            dialog.sync_from_window()
+
+    def _update_vlm_button(self) -> None:
+        if not hasattr(self, "btnVlmReview"):
+            return
+        job = self._vlm_job
+        if job and job.get("active"):
+            total = max(1, int(job.get("total") or 1))
+            done = int(job.get("done") or 0)
+            pct = min(100, int(done * 100 / total))
+            self.btnVlmReview.setText(f"VLM 预审 {pct}%…")
+        else:
+            self.btnVlmReview.setText("VLM 预审…")
+
+    def _on_vlm_progress(self, done: int, total: int, label: str) -> None:
+        job = self._vlm_job
+        if job is not None:
+            job["done"] = int(done)
+            job["total"] = int(total)
+            job["last_label"] = str(label)
+        self._update_vlm_button()
+        self._refresh_vlm_dialog()
+
+    def _record_vlm_seen(self, obs_id: str, verdict: str, confidence: int, model: str) -> None:
+        if self.project is None:
+            return
+        seen = self.project.data.get("vlm_seen")
+        if not isinstance(seen, dict):
+            seen = {}
+            self.project.data["vlm_seen"] = seen
+        seen[obs_id] = {
+            "verdict": str(verdict),
+            "confidence": int(confidence),
+            "model": str(model),
+            "at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    def _vlm_item_still_pending(self, obs_id: str) -> bool:
+        if self.project is None:
+            return False
+        if obs_id.startswith("extra:") and obs_id not in self.project.extras:
+            return False
+        return self.project.get_status(obs_id) == STATUS_PENDING
+
+    def _on_vlm_decided(self, obs_id: str, verdict: str, confidence: int) -> None:
+        job = self._vlm_job
+        if job is None or self.project is None:
+            return
+        counts = job["counts"]
+        changed = False
+        if verdict == "error":
+            counts["errors"] += 1
+        elif self._vlm_item_still_pending(obs_id):
+            action = decide_action(verdict, confidence, job["threshold"], job["auto_confirm"], job["auto_reject"])
+            if action is None:
+                self._ensure_vlm_undo_open()
+                self._record_vlm_seen(obs_id, verdict, confidence, job["model"])
+                counts["kept"] += 1
+                changed = True
+            else:
+                status = STATUS_CONFIRMED if action == "confirmed" else STATUS_REJECTED
+                self._ensure_vlm_undo_open()
+                if self._apply_vlm_status(obs_id, status, verdict, confidence, job["model"]):
+                    counts["confirmed" if action == "confirmed" else "rejected"] += 1
+                else:
+                    counts["errors"] += 1
+                changed = True
+        else:
+            # The user already confirmed/rejected/removed this item while the review ran.
+            counts["kept"] += 1
+        if changed:
+            job["pending_save"] = int(job.get("pending_save") or 0) + 1
+            if job["pending_save"] >= 25:
+                job["pending_save"] = 0
+                self._save_project()
+            self._schedule_vlm_view_refresh(obs_id)
+        self._refresh_vlm_dialog()
+
+    def _schedule_vlm_view_refresh(self, obs_id: str) -> None:
+        parts = str(obs_id).split(":")
         try:
-            dialog.exec()
-        finally:
-            dialog.deleteLater()
+            if parts[0] in ("obj", "sk"):
+                frame_index, cam_id = int(parts[1]), int(parts[2])
+            elif parts[0] == "extra":
+                frame_index, cam_id = int(parts[2]), int(parts[3])
+            else:
+                return
+        except (IndexError, ValueError):
+            return
+        if frame_index != self.frame_index or cam_id != self.cam_id:
+            return
+        self._vlm_view_dirty = True
+        if not self._vlm_refresh_timer.isActive():
+            self._vlm_refresh_timer.start(350)
+
+    def _on_vlm_refresh_timer(self) -> None:
+        if not self._vlm_view_dirty:
+            return
+        if QApplication.mouseButtons() != Qt.NoButton:
+            self._vlm_refresh_timer.start(350)
+            return
+        self._vlm_view_dirty = False
+        if self.session is not None and self.project is not None:
+            self._reload_view(keep_selection=True)
+
+    def _finish_vlm_job(self, summary: str) -> None:
+        job = self._vlm_job
+        if job is not None:
+            job["active"] = False
+            job["cancelling"] = False
+            job["summary"] = summary
+        self._flush_vlm_undo()
+        self._save_project()
+        if self.session is not None:
+            self._vlm_view_dirty = False
+            self._reload_view(keep_selection=True)
+        self._update_vlm_button()
+        self._refresh_action_buttons()
+        self.lblStatus.setText(summary)
+        dialog = self._vlm_dialog
+        if dialog is not None and dialog.isVisible():
+            dialog.on_job_finished()
+
+    def _on_vlm_completed(self, counts: dict) -> None:
+        job = self._vlm_job
+        if job is None:
+            return
+        c = job["counts"]
+        if counts.get("cancelled"):
+            summary = (
+                f"VLM 预审已取消（已完成部分已保存）：确认 {c['confirmed']} · 弃用 {c['rejected']} · "
+                f"留待人工 {c['kept']} · 失败 {c['errors']}（本次 {job.get('total', 0)} 框）"
+            )
+        else:
+            summary = (
+                f"VLM 预审完成：确认 {c['confirmed']} · 弃用 {c['rejected']} · "
+                f"留待人工 {c['kept']} · 失败 {c['errors']}（本次 {job.get('total', 0)} 框）"
+            )
+        self._finish_vlm_job(summary)
+
+    def _on_vlm_failed(self, message: str) -> None:
+        self._finish_vlm_job(f"VLM 预审失败：{message}")
+
+    def _on_vlm_worker_finished(self, worker: VlmReviewWorker) -> None:
+        if self._vlm_worker is worker:
+            self._vlm_worker = None
+        self._update_vlm_button()
+        self._refresh_action_buttons()
+        self._refresh_vlm_dialog()
 
     def _apply_vlm_status(
         self,
@@ -2607,6 +2896,10 @@ class McrecReviewWindow(QMainWindow):
     ) -> bool:
         """Apply one VLM verdict to the overlay and keep the verdict as audit metadata."""
         if self.project is None:
+            return False
+        if obs_id.startswith("extra:") and obs_id not in self.project.extras:
+            return False
+        if self.project.get_status(obs_id) != STATUS_PENDING:
             return False
         try:
             self.project.apply_status(obs_id, status)
@@ -2892,6 +3185,38 @@ class McrecReviewWindow(QMainWindow):
             QMessageBox.information(self, "正在导出", "导出任务尚未完成，请等待导出结束后再关闭窗口。")
             event.ignore()
             return
+        if self._vlm_running():
+            if QMessageBox.question(
+                self,
+                "VLM 预审进行中",
+                "VLM 预审仍在后台运行。退出将取消预审并保存已完成结果，是否继续退出？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+            worker = self._vlm_worker
+            if worker is not None:
+                worker.cancel()
+                self._flush_vlm_undo()
+                try:
+                    self._save_project()
+                except Exception:  # noqa: BLE001 - best effort save on exit
+                    pass
+                if not worker.wait(4000):
+                    worker.terminate()
+                    worker.wait(500)
+        if self._train_dialog is not None and self._train_dialog.is_running():
+            if QMessageBox.question(
+                self,
+                "YOLO 训练进行中",
+                "YOLO 训练仍在后台运行。退出将终止训练进程（未写出的权重可能不完整），是否继续退出？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            ) != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._train_dialog.stop_for_close()
         if self.runtime_tasks.is_busy():
             if QMessageBox.question(
                 self,

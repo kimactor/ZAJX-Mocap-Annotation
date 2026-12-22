@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
 """One-click VLM pre-review dialog: classify pending object boxes with the LAN VLM.
 
-Only pending object boxes are considered. High-confidence ``lantern`` boxes are
-confirmed and high-confidence ``not_lantern`` boxes are rejected (both toggles
-optional); uncertain, low-confidence and failed requests stay pending for the
-human continuous review. The whole batch is one undo step and results are saved
-periodically, so cancelling keeps finished work.
+The review job is owned by the main window (``window.start_vlm_review``), not by
+this dialog: closing the dialog only hides it and the batch keeps running in the
+background, so manual review / other work can continue. Reopening the dialog
+shows live progress and allows cancelling. Items that stay pending (uncertain,
+low confidence, request failure) are remembered in overlay ``vlm_seen`` so a
+later resumed run skips them unless "重新预审" is checked.
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
-import os
 import threading
 from typing import Optional
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
@@ -26,21 +26,16 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QSpinBox,
     QVBoxLayout,
-    QWidget,
 )
 
 from .project import (
     KIND_OBJECT,
-    STATUS_CONFIRMED,
     STATUS_PENDING,
-    STATUS_REJECTED,
     OverlayProject,
     items_for_camera,
 )
-from .providers.vlm_client import classify_box, decide_action, resolve_max_tokens
+from .providers.vlm_client import classify_box
 from .session import MCRecSession
-
-_SAVE_EVERY = 25
 
 
 def collect_pending_objects(
@@ -48,13 +43,22 @@ def collect_pending_objects(
     project: OverlayProject,
     frame_index: Optional[int] = None,
     cam_id: Optional[int] = None,
+    skip_seen: bool = False,
 ) -> list[dict]:
-    """Pending object boxes (source detections and extras) for a whole session or one view."""
+    """Pending object boxes (source detections and extras) for a whole session or one view.
+
+    ``skip_seen`` skips boxes recorded in overlay ``vlm_seen`` (kept pending by an
+    earlier VLM run), so a paused/restarted pre-review continues instead of
+    re-requesting everything.
+    """
     if frame_index is not None:
         frames = [int(frame_index)]
     else:
         frames = range(int(session.total_frames))
     cams = [int(cam_id)] if cam_id is not None else list(session.cameras)
+    seen = project.data.get("vlm_seen") if isinstance(project, OverlayProject) else None
+    if not isinstance(seen, dict):
+        seen = {}
     result: list[dict] = []
     for frame in frames:
         try:
@@ -64,6 +68,8 @@ def collect_pending_objects(
         for cam in cams:
             for item in items_for_camera(bundle, cam, project):
                 if item.kind != KIND_OBJECT or item.status != STATUS_PENDING:
+                    continue
+                if skip_seen and item.id in seen:
                     continue
                 result.append(
                     {
@@ -117,6 +123,8 @@ class VlmReviewWorker(QThread):
         executor = cf.ThreadPoolExecutor(max_workers=self.concurrency)
         futures = {}
         try:
+            from .providers.vlm_client import resolve_max_tokens
+
             # Local tokens are free: let the model think up to its full context length.
             max_tokens = resolve_max_tokens(self.base_url, self.model, self.api_key)
             for item in self.items:
@@ -164,59 +172,38 @@ class VlmReviewWorker(QThread):
 
 
 class VlmReviewDialog(QDialog):
-    """Options + progress for one-click VLM pre-review of the open session."""
+    """Non-modal progress/options view over the main window's background VLM job."""
 
     def __init__(self, window, parent=None):
         super().__init__(parent or window)
         self.window = window
-        self.session = window.session
-        self.project = window.project
-        self.settings = window.model_settings
-        self._worker: Optional[VlmReviewWorker] = None
-        self._snapshot: Optional[dict] = None
-        self._threshold = 80
-        self._auto_confirm = True
-        self._auto_reject = True
-        self._model_name = ""
-        self._counts = {"confirmed": 0, "rejected": 0, "kept": 0, "errors": 0}
-        self._pending_save = 0
-        self._all_items: list[dict] = []
-        self._view_items: list[dict] = []
-
         self.setWindowTitle("VLM 预审")
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(680)
+        self._all_pending: list[dict] = []
+        self._view_pending: list[dict] = []
+        self._seen: dict = {}
+
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        model = str(getattr(self.settings, "vlm_model", "") or "")
-        base = str(getattr(self.settings, "vlm_base_url", "") or "")
-        concurrency = int(getattr(self.settings, "vlm_concurrency", 4) or 4)
-        timeout = float(getattr(self.settings, "vlm_timeout", 60.0) or 60.0)
-        self._model_name = model
+        settings = window.model_settings
+        model = str(getattr(settings, "vlm_model", "") or "")
+        base = str(getattr(settings, "vlm_base_url", "") or "")
+        concurrency = int(getattr(settings, "vlm_concurrency", 1) or 1)
+        timeout = float(getattr(settings, "vlm_timeout", 60.0) or 60.0)
         lbl_model = QLabel(
             f"模型：{model or '（未配置）'} · 服务：{base or '（未配置）'} · 并发 {concurrency} · 超时 {timeout:g}s",
             wordWrap=True,
         )
         root.addWidget(lbl_model)
 
-        if self.session is not None and self.project is not None:
-            self._all_items = collect_pending_objects(self.session, self.project)
-            if self.window.cam_id is not None:
-                self._view_items = collect_pending_objects(
-                    self.session, self.project, self.window.frame_index, self.window.cam_id
-                )
-        lbl_count = QLabel(
-            f"待确认物体框：本会话 {len(self._all_items)} 个；当前视图（帧 {self.window.frame_index} · cam {self.window.cam_id}）{len(self._view_items)} 个",
-            wordWrap=True,
-        )
-        root.addWidget(lbl_count)
+        self.lbl_count = QLabel("", wordWrap=True)
+        root.addWidget(self.lbl_count)
 
         scope_row = QHBoxLayout()
-        self.radio_all = QRadioButton(f"全部帧（所有相机）：{len(self._all_items)} 个")
-        self.radio_view = QRadioButton(f"当前帧当前相机：{len(self._view_items)} 个")
+        self.radio_all = QRadioButton("全部帧（所有相机）")
+        self.radio_view = QRadioButton("当前帧当前相机")
         self.radio_all.setChecked(True)
-        if not self._view_items:
-            self.radio_view.setEnabled(False)
         scope_row.addWidget(self.radio_all)
         scope_row.addWidget(self.radio_view)
         scope_row.addStretch(1)
@@ -228,8 +215,9 @@ class VlmReviewDialog(QDialog):
         self.chk_reject.setChecked(True)
         root.addWidget(self.chk_confirm)
         root.addWidget(self.chk_reject)
+
         threshold_row = QHBoxLayout()
-        threshold_row.addWidget(QLabel("置信度阈值（低于阈值或 uncertain 保持待确认，留给人工连续校对）："))
+        threshold_row.addWidget(QLabel("置信度阈值（低于阈值、uncertain 或失败保持待确认，留给人工连续校对）："))
         self.spin_threshold = QSpinBox()
         self.spin_threshold.setRange(50, 100)
         self.spin_threshold.setValue(80)
@@ -238,8 +226,14 @@ class VlmReviewDialog(QDialog):
         threshold_row.addStretch(1)
         root.addLayout(threshold_row)
 
+        self.chk_rescan = QCheckBox("重新预审此前已留待人工的框（忽略上次已审记录，会重新请求）")
+        self.chk_rescan.setChecked(False)
+        self.chk_rescan.toggled.connect(lambda _checked: self.refresh_counts())
+        root.addWidget(self.chk_rescan)
+
         hint = QLabel(
-            "仅处理待确认物体框；请求失败/超时不改状态。整批可 Ctrl+Z 一次撤销；运行中可取消并保留已完成结果。",
+            "预审在后台运行：关闭本窗口不影响进度，可继续人工校对和其他操作；主界面「VLM 预审」按钮显示进度，可随时重新打开查看或取消。\n"
+            "只处理待确认物体框；请求失败/超时不改状态。每 25 项自动存盘；结束/取消后整批可 Ctrl+Z 撤销。",
             wordWrap=True,
         )
         hint.setStyleSheet("color: #94a3b8;")
@@ -265,139 +259,154 @@ class VlmReviewDialog(QDialog):
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._on_cancel)
         self.btn_close = QPushButton("关闭")
-        self.btn_close.clicked.connect(self.accept)
+        self.btn_close.setToolTip("关闭窗口不会中断预审，任务继续在后台运行")
+        self.btn_close.clicked.connect(self.close)
         btn_row.addWidget(self.btn_start)
         btn_row.addWidget(self.btn_cancel)
         btn_row.addWidget(self.btn_close)
         root.addLayout(btn_row)
 
-        if not self._all_items:
-            self.btn_start.setEnabled(False)
-            self.lbl_summary.setText("本会话没有待确认的物体框（可能已全部确认/弃用，可直接人工校对或换新会话）。")
+        self.refresh_counts()
+        self.sync_from_window()
 
-    # ---------- worker control ----------
-    def _scope_items(self) -> list[dict]:
-        return self._view_items if self.radio_view.isChecked() else self._all_items
+    # ---------- scope / counts ----------
+    def _filtered(self, items: list[dict]) -> list[dict]:
+        if self.chk_rescan.isChecked():
+            return list(items)
+        return [it for it in items if it["id"] not in self._seen]
 
-    def _set_running(self, running: bool) -> None:
-        for widget in (self.radio_all, self.radio_view, self.chk_confirm, self.chk_reject, self.spin_threshold):
-            widget.setEnabled(not running and not (widget is self.radio_view and not self._view_items))
-        self.btn_start.setEnabled(not running)
-        self.btn_cancel.setEnabled(running)
-        self.btn_close.setEnabled(not running)
+    def refresh_counts(self) -> None:
+        session, project = self.window.session, self.window.project
+        if session is None or project is None:
+            self._all_pending, self._view_pending, self._seen = [], [], {}
+        else:
+            self._all_pending = collect_pending_objects(session, project)
+            self._view_pending = collect_pending_objects(session, project, self.window.frame_index, self.window.cam_id)
+            seen = project.data.get("vlm_seen")
+            self._seen = seen if isinstance(seen, dict) else {}
+        all_sel = self._filtered(self._all_pending)
+        view_sel = self._filtered(self._view_pending)
+        self.radio_all.setText(f"全部帧（所有相机）：{len(all_sel)} 个")
+        self.radio_view.setText(f"当前帧当前相机：{len(view_sel)} 个")
+        if not view_sel:
+            self.radio_view.setEnabled(False)
+            if self.radio_view.isChecked():
+                self.radio_all.setChecked(True)
+        else:
+            self.radio_view.setEnabled(True)
+        seen_count = sum(1 for it in self._all_pending if it["id"] in self._seen)
+        text = (
+            f"待确认物体框：本会话 {len(all_sel)} 个；当前视图（帧 {self.window.frame_index} · cam {self.window.cam_id}）"
+            f"{len(view_sel)} 个"
+        )
+        if seen_count:
+            text += f"；其中已预审留待人工 {seen_count} 个（默认跳过，勾选下方可重新预审）"
+        self.lbl_count.setText(text)
 
+    def _selected_items(self) -> list[dict]:
+        base = self._view_pending if self.radio_view.isChecked() else self._all_pending
+        return self._filtered(base)
+
+    # ---------- background job sync ----------
+    def _job_active(self) -> bool:
+        job = getattr(self.window, "_vlm_job", None)
+        return bool(job and job.get("active"))
+
+    def sync_from_window(self) -> None:
+        running = self._job_active()
+        job = getattr(self.window, "_vlm_job", None)
+        for widget in (self.radio_all, self.radio_view, self.chk_confirm, self.chk_reject, self.spin_threshold, self.chk_rescan):
+            widget.setEnabled(not running)
+        if running:
+            self.radio_view.setEnabled(False)
+        else:
+            self.refresh_radio_enabled()
+        self.btn_start.setEnabled(not running and bool(self._selected_items()))
+        self.btn_cancel.setEnabled(running and not bool(job and job.get("cancelling")))
+        self.btn_close.setEnabled(True)
+        if job:
+            total = int(job.get("total") or 0)
+            done = int(job.get("done") or 0)
+            self.progress.setRange(0, max(1, total))
+            self.progress.setValue(min(done, max(1, total)))
+            c = job.get("counts") or {}
+            if running:
+                label = str(job.get("last_label") or "")
+                self.lbl_progress.setText(
+                    "正在取消…（等待进行中的请求返回后保存已完成结果）"
+                    if job.get("cancelling")
+                    else f"后台运行中：{done}/{total} · 当前：{label}"
+                )
+                self.lbl_summary.setText(
+                    f"已处理结果：确认 {c.get('confirmed', 0)} · 弃用 {c.get('rejected', 0)} · "
+                    f"留待人工 {c.get('kept', 0)} · 失败 {c.get('errors', 0)}"
+                )
+            else:
+                self.lbl_progress.setText("完成")
+                self.lbl_summary.setText(str(job.get("summary") or ""))
+        else:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(0)
+            self.lbl_progress.setText("就绪")
+            self.lbl_summary.setText("")
+
+    def refresh_radio_enabled(self) -> None:
+        view_sel = self._filtered(self._view_pending)
+        self.radio_view.setEnabled(bool(view_sel))
+        if not view_sel and self.radio_view.isChecked():
+            self.radio_all.setChecked(True)
+
+    def on_job_finished(self) -> None:
+        if not self._job_active():
+            self.refresh_counts()
+        self.sync_from_window()
+
+    # ---------- actions ----------
     def _on_start(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._job_active():
             return
-        if self.session is None or self.project is None:
+        window = self.window
+        if getattr(window, "_ai_busy", False) or getattr(window, "_export_active", False):
+            QMessageBox.information(self, "VLM 预审", "当前有其他 AI/导出任务在运行，请稍后再开始 VLM 预审。")
             return
-        base = str(getattr(self.settings, "vlm_base_url", "") or "").strip()
-        model = str(getattr(self.settings, "vlm_model", "") or "").strip()
+        batch = getattr(window, "_batch_job", None)
+        if batch is not None and batch.is_active():
+            QMessageBox.information(self, "VLM 预审", "批量预标注运行中，请完成或取消后再开始 VLM 预审。")
+            return
+        export_worker = getattr(window, "_export_worker", None)
+        if export_worker is not None and export_worker.isRunning():
+            QMessageBox.information(self, "VLM 预审", "当前有导出任务在运行，请稍候。")
+            return
+        settings = window.model_settings
+        base = str(getattr(settings, "vlm_base_url", "") or "").strip()
+        model = str(getattr(settings, "vlm_model", "") or "").strip()
         if not base or not model:
             QMessageBox.warning(self, "VLM 预审", "请先在「模型配置」中填写 VLM 服务地址和模型名，并点“测试连通”确认可用。")
             return
-        items = self._scope_items()
+        items = self._selected_items()
+        if not items:
+            QMessageBox.information(self, "VLM 预审", "所选范围内没有待确认的物体框（或都已被上次预审留待人工；可勾选“重新预审”）。")
+            return
+        self.refresh_counts()
+        items = self._selected_items()
         if not items:
             QMessageBox.information(self, "VLM 预审", "所选范围内没有待确认的物体框。")
             return
-        self._threshold = int(self.spin_threshold.value())
-        self._auto_confirm = bool(self.chk_confirm.isChecked())
-        self._auto_reject = bool(self.chk_reject.isChecked())
-        if not self._auto_confirm and not self._auto_reject:
+        auto_confirm = bool(self.chk_confirm.isChecked())
+        auto_reject = bool(self.chk_reject.isChecked())
+        if not auto_confirm and not auto_reject:
             QMessageBox.information(self, "VLM 预审", "请至少勾选“自动确认”或“自动弃用”之一。")
             return
-        self._snapshot = self.window._snapshot_project()
-        self._counts = {"confirmed": 0, "rejected": 0, "kept": 0, "errors": 0}
-        self._pending_save = 0
-        self._total = len(items)
-        self.lbl_summary.setText("")
-        self.progress.setRange(0, max(1, self._total))
-        self.progress.setValue(0)
-        self.lbl_progress.setText("正在连接 VLM 并预审…")
-        self._set_running(True)
-        self.window._set_ai_busy(True)
-        worker = VlmReviewWorker(
-            items,
-            base,
-            model,
-            str(getattr(self.settings, "vlm_api_key", "") or ""),
-            float(getattr(self.settings, "vlm_timeout", 60.0) or 60.0),
-            int(getattr(self.settings, "vlm_concurrency", 4) or 4),
-            parent=self,
-        )
-        worker.progress.connect(self._on_progress)
-        worker.decided.connect(self._on_decided)
-        worker.completed.connect(self._on_completed)
-        worker.failed.connect(self._on_failed)
-        self._worker = worker
-        worker.start()
+        options = {
+            "threshold": int(self.spin_threshold.value()),
+            "auto_confirm": auto_confirm,
+            "auto_reject": auto_reject,
+        }
+        if not window.start_vlm_review(options, items):
+            QMessageBox.information(self, "VLM 预审", "无法启动预审（可能已有预审在运行）。")
+            return
+        self.sync_from_window()
 
     def _on_cancel(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self.btn_cancel.setEnabled(False)
-            self.lbl_progress.setText("正在取消…（等待进行中的请求返回后保存已完成结果）")
-
-    def _on_progress(self, done: int, total: int, label: str) -> None:
-        self.progress.setRange(0, max(1, int(total)))
-        self.progress.setValue(int(done))
-        self.lbl_progress.setText(f"进度 {done}/{total}：{label}")
-
-    def _on_decided(self, obs_id: str, verdict: str, confidence: int) -> None:
-        if verdict == "error":
-            self._counts["errors"] += 1
-            return
-        action = decide_action(verdict, confidence, self._threshold, self._auto_confirm, self._auto_reject)
-        if action is None:
-            self._counts["kept"] += 1
-            return
-        status = STATUS_CONFIRMED if action == "confirmed" else STATUS_REJECTED
-        if not self.window._apply_vlm_status(obs_id, status, verdict, confidence, self._model_name):
-            self._counts["errors"] += 1
-            return
-        self._counts["confirmed" if action == "confirmed" else "rejected"] += 1
-        self._pending_save += 1
-        if self._pending_save >= _SAVE_EVERY:
-            self._pending_save = 0
-            self.window._save_project()
-
-    def _finish(self, summary: str) -> None:
-        self.window._set_ai_busy(False)
-        if self.window.project is not None:
-            if self._snapshot is not None and self._snapshot.get("revision") != self.window.project.data.get("revision"):
-                self.window._commit_undo(self._snapshot, "VLM 预审")
-            self.window._save_project()
-            self.window._reload_view(keep_selection=True)
-            self.window._refresh_action_buttons()
-        self._snapshot = None
-        self.lbl_summary.setText(summary)
-        self.lbl_progress.setText("完成")
-        self._set_running(False)
-
-    def _on_completed(self, counts: dict) -> None:
-        c = self._counts
-        total = int(counts.get("total", 0))
-        summary = (
-            f"预审完成：共 {total} 个；自动确认 {c['confirmed']} · 自动弃用 {c['rejected']} · "
-            f"留待人工 {c['kept']} · 失败 {c['errors']}"
-        )
-        if counts.get("cancelled"):
-            summary = "已取消（已完成部分已保存）：" + summary.split("：", 1)[1]
-        self._finish(summary)
-
-    def _on_failed(self, message: str) -> None:
-        self._finish(f"预审失败：{message}")
-
-    # ---------- closing ----------
-    def reject(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._on_cancel()
-            return
-        super().reject()
-
-    def closeEvent(self, event) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._on_cancel()
-            event.ignore()
-            return
-        super().closeEvent(event)
+        self.window.cancel_vlm_review()
+        self.sync_from_window()

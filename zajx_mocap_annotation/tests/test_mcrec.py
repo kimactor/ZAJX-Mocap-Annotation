@@ -4144,6 +4144,115 @@ class VlmDialogTests(unittest.TestCase):
                 window.deleteLater()
                 self.app.processEvents()
 
+    def test_vlm_background_job_decisions_seen_skip_and_undo_flush(self):
+        from zajx_mocap_annotation.mcrec.vlm_dialog import collect_pending_objects
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            window = McrecReviewWindow(
+                session_dir=session_dir,
+                project_path=os.path.join(tmp, "overlay.zajx_mocap_annotation.json"),
+            )
+            window.show()
+            self.app.processEvents()
+            try:
+                extra_id = window.project.add_extra(
+                    KIND_OBJECT, 1, 0, [5.0, 5.0, 20.0, 20.0], label=0, label_name="lantern", source="manual"
+                )
+                pending = collect_pending_objects(window.session, window.project)
+                self.assertEqual({p["id"] for p in pending}, {"obj:0:0:3:0", extra_id})
+                window._vlm_job = {
+                    "active": True,
+                    "threshold": 80,
+                    "auto_confirm": True,
+                    "auto_reject": True,
+                    "model": "fake-vlm",
+                    "total": 2,
+                    "done": 0,
+                    "counts": {"confirmed": 0, "rejected": 0, "kept": 0, "errors": 0},
+                    "last_label": "",
+                    "pending_save": 0,
+                    "cancelling": False,
+                    "summary": "",
+                }
+                window._vlm_undo_snapshot = None
+                window._on_vlm_decided("obj:0:0:3:0", "lantern", 92)
+                self.assertEqual(window.project.get_status("obj:0:0:3:0"), STATUS_CONFIRMED)
+                self.assertEqual(window.project.items["obj:0:0:3:0"]["vlm"]["verdict"], "lantern")
+                window._on_vlm_decided(extra_id, "uncertain", 40)
+                self.assertEqual(window.project.get_status(extra_id), STATUS_PENDING)
+                self.assertIn(extra_id, window.project.data["vlm_seen"])
+                self.assertEqual(
+                    [p["id"] for p in collect_pending_objects(window.session, window.project)], [extra_id]
+                )
+                self.assertEqual(
+                    collect_pending_objects(window.session, window.project, skip_seen=True), []
+                )
+                # A manual action during the run flushes the open VLM undo transaction first.
+                manual_snapshot = window._snapshot_project()
+                window._commit_undo(manual_snapshot, "人工操作")
+                self.assertEqual([e["label"] for e in window._undo_stack][-2:], ["VLM 预审", "人工操作"])
+                window._on_vlm_completed(
+                    {"total": 2, "lantern": 1, "not_lantern": 0, "uncertain": 1, "errors": 0, "cancelled": False}
+                )
+                self.assertFalse(window._vlm_job["active"])
+                self.assertIn("VLM 预审完成", window._vlm_job["summary"])
+                # A late VLM decision must not overwrite an item the user already confirmed.
+                window._vlm_job = {
+                    "active": True,
+                    "threshold": 80,
+                    "auto_confirm": True,
+                    "auto_reject": True,
+                    "model": "fake-vlm",
+                    "total": 1,
+                    "done": 0,
+                    "counts": {"confirmed": 0, "rejected": 0, "kept": 0, "errors": 0},
+                    "last_label": "",
+                    "pending_save": 0,
+                    "cancelling": False,
+                    "summary": "",
+                }
+                window._on_vlm_decided("obj:0:0:3:0", "not_lantern", 95)
+                self.assertEqual(window.project.get_status("obj:0:0:3:0"), STATUS_CONFIRMED)
+                self.assertEqual(window._vlm_job["counts"]["kept"], 1)
+                window._vlm_job["active"] = False
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
+    def test_train_dialog_runs_in_background_when_closed(self):
+        from zajx_mocap_annotation.mcrec.window import McrecReviewWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = make_recording(tmp, write_images=True)
+            window = McrecReviewWindow(
+                session_dir=session_dir,
+                project_path=os.path.join(tmp, "overlay.zajx_mocap_annotation.json"),
+            )
+            window.show()
+            self.app.processEvents()
+            try:
+                window._open_train_dialog()
+                dialog = window._train_dialog
+                self.assertIsNotNone(dialog)
+                self.assertTrue(dialog.isVisible())
+                self.assertFalse(dialog.isModal())
+                # Closing only hides; reopening reuses the same dialog instance.
+                dialog.close()
+                self.app.processEvents()
+                self.assertFalse(dialog.isVisible())
+                window._open_train_dialog()
+                self.assertIs(window._train_dialog, dialog)
+                self.assertTrue(dialog.isVisible())
+                self.assertTrue(window.btnTrainYolo.isEnabled())
+                dialog.hide()
+            finally:
+                window.close()
+                window.deleteLater()
+                self.app.processEvents()
+
     def test_model_config_dialog_vlm_test_connection_button(self):
         from zajx_mocap_annotation.mcrec.providers.model_config import ModelSettings
         from zajx_mocap_annotation.mcrec.runtime_dialog import ModelConfigDialog
@@ -4365,9 +4474,11 @@ class TrainDialogWidgetTests(unittest.TestCase):
                         dialog._handle_line('__TRAIN_DONE__ {"ok": true, "save_dir": "D:/x", "best": "D:/x/weights/best.pt"}')
                         self.assertTrue(dialog._done_payload.get("ok"))
                         dialog._set_running(True)
-                        self.assertTrue(window._ai_busy)
+                        # Training runs in the background: it no longer locks the main window's AI flag.
+                        self.assertFalse(window._ai_busy)
                         self.assertFalse(dialog.btn_start.isEnabled())
                         self.assertTrue(dialog.btn_stop.isEnabled())
+                        self.assertTrue(dialog.btn_close.isEnabled())
                         dialog._set_running(False)
                         self.assertFalse(window._ai_busy)
                         self.assertTrue(dialog.btn_start.isEnabled())
