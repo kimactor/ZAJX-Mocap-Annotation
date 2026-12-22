@@ -455,7 +455,7 @@ class ModelConfigDialog(QDialog):
         self.spin_vlm_concurrency = QSpinBox()
         self.spin_vlm_concurrency.setRange(1, 32)
         self.spin_vlm_concurrency.setFixedWidth(64)
-        self.spin_vlm_concurrency.setToolTip("同时发往 VLM 服务的最大请求数")
+        self.spin_vlm_concurrency.setToolTip("同时发往 VLM 服务的最大请求数；单卡局域网服务端建议 1（并发只会让每个请求互相拖慢）")
         vlm_row3.addWidget(self.spin_vlm_concurrency)
         vlm_row3.addSpacing(12)
         vlm_row3.addWidget(QLabel("超时(秒):", objectName="rtHint"))
@@ -532,7 +532,7 @@ class ModelConfigDialog(QDialog):
 
         self.edit_vlm_base_url.setText(str(getattr(settings, "vlm_base_url", "") or ""))
         self.edit_vlm_model.setText(str(getattr(settings, "vlm_model", "") or ""))
-        self.spin_vlm_concurrency.setValue(max(1, int(getattr(settings, "vlm_concurrency", 4) or 4)))
+        self.spin_vlm_concurrency.setValue(max(1, int(getattr(settings, "vlm_concurrency", 1) or 1)))
         self.spin_vlm_timeout.setValue(max(5, int(float(getattr(settings, "vlm_timeout", 60.0) or 60.0))))
         self._refresh_vlm_key_state()
         for widget in (
@@ -616,7 +616,7 @@ class ModelConfigDialog(QDialog):
             self.edit_vlm_api_key.clear()
             changed = True
         concurrency = int(self.spin_vlm_concurrency.value())
-        if int(getattr(self.settings, "vlm_concurrency", 4) or 4) != concurrency:
+        if int(getattr(self.settings, "vlm_concurrency", 1) or 1) != concurrency:
             self.settings.vlm_concurrency = concurrency
             changed = True
         timeout = float(self.spin_vlm_timeout.value())

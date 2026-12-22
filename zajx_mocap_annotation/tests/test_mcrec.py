@@ -3852,6 +3852,7 @@ class _FakeVlmServer:
         good_key: str = "sk-good",
         context_length: int = 131072,
         max_tokens_limit: int = 0,
+        fail_first: int = 0,
     ):
         import http.server
         import threading
@@ -3860,6 +3861,7 @@ class _FakeVlmServer:
         self.good_key = good_key
         self.context_length = int(context_length)
         self.max_tokens_limit = int(max_tokens_limit)
+        self.fail_first = int(fail_first)
         self.requests: list[dict] = []
         owner = self
 
@@ -3908,6 +3910,11 @@ class _FakeVlmServer:
                 length = int(self.headers.get("Content-Length") or 0)
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 owner.requests.append(payload)
+                if owner.fail_first:
+                    code = owner.fail_first
+                    owner.fail_first = 0
+                    self._send(code, {"error": {"message": "transient"}})
+                    return
                 if owner.max_tokens_limit and int(payload.get("max_tokens") or 0) > owner.max_tokens_limit:
                     self._send(400, {"error": {"message": "max_tokens too large"}})
                     return
@@ -4061,6 +4068,29 @@ class VlmClientTests(unittest.TestCase):
                 worker_requests = server.requests[before_worker:]
                 self.assertEqual(len(worker_requests), 2)
                 self.assertTrue(all(req["max_tokens"] == 131072 for req in worker_requests))
+        finally:
+            server.close()
+
+    def test_classify_box_retries_transient_503(self):
+        if not _qt_available():
+            self.skipTest("PySide6 not installed")
+        from unittest import mock as umock
+
+        from zajx_mocap_annotation.mcrec.providers import vlm_client
+
+        server = _FakeVlmServer(reply="lantern 88", fail_first=503)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                img = os.path.join(tmp, "f.png")
+                _write_blank_png(img, width=64, height=48)
+                with umock.patch.object(vlm_client.time, "sleep"):
+                    result = vlm_client.classify_box(
+                        server.base_url, "fake-vlm", "sk-good", img, [10.0, 8.0, 40.0, 36.0], timeout=5
+                    )
+            self.assertEqual(result["verdict"], "lantern")
+            self.assertEqual(result["confidence"], 88)
+            self.assertEqual(server.fail_first, 0)
+            self.assertEqual(len(server.requests), 2)
         finally:
             server.close()
 

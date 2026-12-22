@@ -97,7 +97,7 @@ class ModelSettings:
     vlm_base_url: str = ""
     vlm_model: str = ""
     vlm_api_key: str = ""
-    vlm_concurrency: int = 4
+    vlm_concurrency: int = 1
     vlm_timeout: float = 60.0
     config_path: str = field(default="", repr=False, compare=False)
 

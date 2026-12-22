@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Optional
@@ -219,8 +220,12 @@ def classify_box(
     try:
         body = _request_json("POST", url, payload, api_key, timeout)
     except urllib.error.HTTPError as exc:
+        if exc.code in (502, 503, 504):
+            # Transient server busy/unavailable (single-GPU server): one short retry.
+            time.sleep(1.5)
+            body = _request_json("POST", url, payload, api_key, timeout)
         # Some servers reject max_tokens larger than the remaining context; retry with a modest cap.
-        if exc.code in (400, 413, 422) and int(max_tokens) > _MAX_TOKENS_RETRY:
+        elif exc.code in (400, 413, 422) and int(max_tokens) > _MAX_TOKENS_RETRY:
             payload["max_tokens"] = _MAX_TOKENS_RETRY
             body = _request_json("POST", url, payload, api_key, timeout)
         else:
