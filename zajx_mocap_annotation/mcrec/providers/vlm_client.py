@@ -21,9 +21,8 @@ VLM_PROMPT = (
     "这是一张监控/现场录制的局部裁剪画面（暗光/红外，画面偏灰），红色矩形框标出了待判定的目标。\n"
     "请判断红框里的物体是不是要标注的灯笼（lantern）：灯笼/灯笼串/提灯，可能是点亮发光的，也可能是未点亮（暗的）的灯笼外壳/圆筒/椭圆体，常被长杆举着、手提或放在地面，带骨架、外壳、提手等结构。\n"
     "不是灯笼的情况包括：镜头光晕/眩光/光斑（没有实体结构）、吸顶灯或固定照明灯、反光、人的身体、其他物体。\n"
-    "先仔细看红框内外的画面再下结论。最后只输出一行：\n"
-    "verdict confidence\n"
-    "verdict 只能是 lantern、not_lantern、uncertain 之一；confidence 是 0 到 100 的整数（你对这个判断的把握）。不要输出其他内容。"
+    "请只做最简短的判断（最多一句理由，不要长篇分析），最后一行只输出：verdict confidence\n"
+    "verdict 只能是 lantern、not_lantern、uncertain 之一；confidence 是 0 到 100 的整数。不要输出其他内容。"
 )
 
 _VERDICT_RE = re.compile(r"(not_lantern|lantern|uncertain)\D{0,20}(\d{1,3})?")
